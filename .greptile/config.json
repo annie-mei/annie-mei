@@ -1,4 +1,6 @@
 {
+  "effort": "plus",
+  "autoReview": ["open", "push", "rebase"],
   "rules": [
     {
       "id": "external-response-user-impact",
