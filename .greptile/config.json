@@ -1,0 +1,19 @@
+{
+  "rules": [
+    {
+      "id": "external-response-user-impact",
+      "rule": "When a change adds or edits a type deserialized from an external API response (AniList, MyAnimeList, Spotify, LLM providers) or edits code that reads one, check whether data the change itself treats as possibly absent, null, empty or malformed can still make the whole response fail to deserialize, panic, or end the command before the user gets a usable reply. Common causes are a required container whose contents the change handles as optional, unwrap, expect or indexing on response data, and error paths that discard otherwise usable results. Report a finding only with concrete evidence that the input occurs: the provider's documented schema, a fixture or test payload, optional handling of the same data elsewhere in the change or repository, or an observed failure. State the failing input and what the user sees. Do not ask to make fields optional without that evidence; prefer a targeted default or fallback plus a regression test that deserializes a representative payload. Other repository conventions such as tracing still apply, but a broken user reply ranks above missing instrumentation.",
+      "scope": [
+        "src/models/*.rs",
+        "src/commands/**/*.rs",
+        "src/utils/requests/**/*.rs",
+        "src/utils/llm/**/*.rs",
+        "src/utils/fetch_by_arguments.rs",
+        "src/utils/guild.rs",
+        "src/utils/response_fetcher.rs",
+        "src/utils/spotify.rs"
+      ],
+      "severity": "high"
+    }
+  ]
+}
