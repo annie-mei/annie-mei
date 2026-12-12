@@ -1,0 +1,4 @@
+{
+  "effort": "plus",
+  "autoReview": ["open", "push", "rebase"]
+}
