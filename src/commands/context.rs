@@ -10,6 +10,7 @@ use tracing::instrument;
 
 use crate::utils::requests::anilist::AniListClient;
 
+/// Command dependencies shared by Gateway events and shard-free QA interactions.
 #[derive(Clone)]
 pub struct CommandContext {
     pub http: Arc<Http>,
@@ -19,6 +20,7 @@ pub struct CommandContext {
 }
 
 impl CommandContext {
+    /// Share Serenity's live cache and application data without retaining the shard.
     #[instrument(name = "command.context.from_serenity", skip(ctx, anilist))]
     pub fn from_serenity(ctx: &Context, anilist: &AniListClient) -> Self {
         Self {

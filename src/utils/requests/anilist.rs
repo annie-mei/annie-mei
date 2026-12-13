@@ -42,6 +42,7 @@ impl std::error::Error for AniListRequestError {}
 const ANILIST_TIMEOUT_SECS: u64 = 10;
 const ANILIST_ENDPOINT: &str = "https://graphql.anilist.co/";
 
+/// A reusable AniList transport. Clones share the underlying HTTP connection pool.
 #[derive(Clone)]
 pub struct AniListClient {
     http: Client,
@@ -49,6 +50,7 @@ pub struct AniListClient {
 }
 
 impl AniListClient {
+    /// Bind all queries to one endpoint and deadline, including local QA fixtures.
     #[instrument(name = "http.anilist.client.new", skip(endpoint))]
     pub fn new(endpoint: Url, timeout: Duration) -> Result<Self, AniListRequestError> {
         install_rustls_crypto_provider();
@@ -61,6 +63,7 @@ impl AniListClient {
         Ok(Self { http, endpoint })
     }
 
+    /// Use the public GraphQL endpoint with the bot's ten-second timeout.
     #[instrument(name = "http.anilist.client.production")]
     pub fn production() -> Result<Self, AniListRequestError> {
         let endpoint = Url::parse(ANILIST_ENDPOINT)
@@ -68,6 +71,7 @@ impl AniListClient {
         Self::new(endpoint, Duration::from_secs(ANILIST_TIMEOUT_SECS))
     }
 
+    /// Return the raw response so each query can handle partial GraphQL results.
     #[instrument(name = "http.anilist.send_request", skip(self, json))]
     pub async fn send_request(&self, json: Value) -> Result<String, AniListRequestError> {
         let response = self

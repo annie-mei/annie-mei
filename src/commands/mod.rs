@@ -122,6 +122,7 @@ impl BotCommand {
     }
 }
 
+/// Route a slash command through the same catalog used for registration.
 #[instrument(name = "command.dispatch", skip(ctx, interaction), fields(command = %interaction.data.name))]
 pub async fn dispatch_command(ctx: &CommandContext, interaction: &mut CommandInteraction) {
     if let Some(command) = BotCommand::from_name(&interaction.data.name) {
@@ -141,6 +142,7 @@ pub async fn dispatch_command(ctx: &CommandContext, interaction: &mut CommandInt
     }
 }
 
+/// Route settings controls and reject unrecognized controls privately.
 #[instrument(name = "component.dispatch", skip(ctx, interaction), fields(custom_id = %interaction.data.custom_id))]
 pub async fn dispatch_component(ctx: &CommandContext, interaction: &mut ComponentInteraction) {
     if settings::is_settings_component(&interaction.data.custom_id) {

@@ -13,6 +13,7 @@ use annie_mei::{
     utils::{
         database::{DatabasePoolKey, DbPool, run_migrations},
         requests::anilist::AniListClient,
+        statics::REDIS_URL,
     },
 };
 use axum::{
@@ -32,6 +33,7 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle, time::timeout};
 use tracing::instrument;
 
+const QA_DATABASE_URL: &str = "QA_DATABASE_URL";
 const APPLICATION: u64 = 200000000000000002;
 const USER: &str = "200000000000000005";
 const OTHER_USER: &str = "200000000000000006";
@@ -131,11 +133,11 @@ impl Journey {
     async fn new(upstream: Upstream) -> Self {
         // No DATABASE_URL fallback: accidental normal test invocation must not
         // touch a shared DB. The runner supplies a fresh loopback service.
-        let database_url = env::var("QA_DATABASE_URL").expect("run scripts/qa.sh");
+        let database_url = env::var(QA_DATABASE_URL).expect("run scripts/qa.sh");
         let parsed = url::Url::parse(&database_url).expect("valid QA database URL");
         assert_eq!(parsed.host_str(), Some("127.0.0.1"));
         assert_eq!(parsed.username(), "annie_qa");
-        let redis_url = env::var("REDIS_URL").expect("run scripts/qa.sh");
+        let redis_url = env::var(REDIS_URL).expect("run scripts/qa.sh");
         assert_eq!(
             url::Url::parse(&redis_url)
                 .expect("valid QA Redis URL")
@@ -355,7 +357,7 @@ async fn settings_persist_into_anime_response_and_real_cache() {
         .expect("menu options");
     let selected: Vec<_> = options
         .iter()
-        .filter(|option| option["default"] == true)
+        .filter(|option| option["default"].as_bool().unwrap_or(false))
         .map(|option| option["value"].as_str().expect("value"))
         .collect();
     assert_eq!(selected, ["english"]);
@@ -377,7 +379,7 @@ async fn settings_persist_into_anime_response_and_real_cache() {
     );
 
     let (cached, ttl): (String, i64) = tokio::task::spawn_blocking(|| {
-        let client = redis::Client::open(env::var("REDIS_URL").expect("runner Redis URL"))
+        let client = redis::Client::open(env::var(REDIS_URL).expect("runner Redis URL"))
             .expect("Redis client");
         let mut connection = client.get_connection().expect("Redis connection");
         let value = redis::cmd("GET")
