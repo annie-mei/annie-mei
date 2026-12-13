@@ -69,7 +69,7 @@ jobs:
           echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
           echo "is_release=${is_release}" >> "$GITHUB_OUTPUT"
       - name: Cache
-        uses: Swatinem/rust-cache@v2.9.2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: "true"
           prefix-key: "annie-mei"
@@ -90,16 +90,15 @@ jobs:
         if: steps.release-meta.outputs.is_release == 'true'
         id: sentry-release
         continue-on-error: true
-        uses: getsentry/action-release@ff07929a6537bac57790c3451cf4d364aca38528 # v3.7.0
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
           SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
-        with:
-          release: ${{ steps.release-meta.outputs.release }}
-          set_commits: auto
-          ignore_missing: true
-          disable_telemetry: true
+          SENTRY_RELEASE: ${{ steps.release-meta.outputs.release }}
+        run: |
+          sentry-cli releases new "$SENTRY_RELEASE"
+          sentry-cli releases set-commits "$SENTRY_RELEASE" --auto --ignore-missing
+          sentry-cli releases finalize "$SENTRY_RELEASE"
       - name: Warn on Sentry release failure
         if: steps.sentry-release.outcome == 'failure'
         run: echo "::warning::Sentry release creation failed — commit tracking and release resolution may be incomplete"
