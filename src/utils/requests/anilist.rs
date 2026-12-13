@@ -1,4 +1,3 @@
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use reqwest::Client;
@@ -96,25 +95,4 @@ impl AniListClient {
 
         Ok(body)
     }
-}
-
-static ANILIST_CLIENT: LazyLock<Result<AniListClient, String>> =
-    LazyLock::new(|| AniListClient::production().map_err(|error| error.to_string()));
-
-#[instrument(name = "http.anilist.client", level = "trace")]
-pub(crate) fn default_client() -> Result<&'static AniListClient, AniListRequestError> {
-    match &*ANILIST_CLIENT {
-        Ok(client) => Ok(client),
-        Err(error) => Err(AniListRequestError::ClientBuild(error.clone())),
-    }
-}
-
-#[instrument(
-    name = "http.anilist.send_request",
-    skip(json),
-    fields(endpoint = "https://graphql.anilist.co/")
-)]
-pub async fn send_request(json: Value) -> Result<String, AniListRequestError> {
-    let client = default_client()?;
-    client.send_request(json).await
 }

@@ -1,4 +1,4 @@
-use crate::utils::requests::anilist::{AniListClient, AniListRequestError, default_client};
+use crate::utils::requests::anilist::{AniListClient, AniListRequestError};
 
 use serde_json::json;
 use tracing::{info, instrument, warn};
@@ -111,14 +111,8 @@ async fn fetch_name_search(
     Ok((result, has_results))
 }
 
-#[instrument(name = "anilist.fetch_by_id", skip(query), fields(id = id))]
-pub async fn fetch_by_id(query: String, id: u32) -> Result<String, AniListRequestError> {
-    let client = default_client()?;
-    fetch_by_id_with_client(client, query, id).await
-}
-
-#[instrument(name = "anilist.fetch_by_id_with_client", skip(client, query), fields(id = id))]
-pub async fn fetch_by_id_with_client(
+#[instrument(name = "anilist.fetch_by_id", skip(client, query), fields(id = id))]
+pub async fn fetch_by_id(
     client: &AniListClient,
     query: String,
     id: u32,
@@ -129,14 +123,8 @@ pub async fn fetch_by_id_with_client(
     Ok(result)
 }
 
-#[instrument(name = "anilist.fetch_by_name", skip(query), fields(name_len = name.len()))]
-pub async fn fetch_by_name(query: String, name: String) -> Result<String, AniListRequestError> {
-    let client = default_client()?;
-    fetch_by_name_with_client(client, query, name).await
-}
-
-#[instrument(name = "anilist.fetch_by_name_with_client", skip(client, query), fields(name_len = name.len()))]
-pub async fn fetch_by_name_with_client(
+#[instrument(name = "anilist.fetch_by_name", skip(client, query, name), fields(name_len = name.len()))]
+pub async fn fetch_by_name(
     client: &AniListClient,
     query: String,
     name: String,

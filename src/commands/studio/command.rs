@@ -86,7 +86,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
     );
     info!(search_len = search_term.len(), "Got command 'studio'");
 
-    let response = handle_studio(fetch_studio(&search_term).await);
+    let response = handle_studio(fetch_studio(&ctx.anilist, &search_term).await);
     let result = match response {
         CommandResponse::Content(text) | CommandResponse::Message(text) => {
             interaction

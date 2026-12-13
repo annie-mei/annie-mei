@@ -22,6 +22,7 @@ These journeys exercise the shared production execution path against real Postgr
 - Repeat that search as a second user. Verify the default title preference remains independent, no second AniList request occurs, and real Redis contains the response with an expiring TTL.
 - Change a server setting with `MANAGE_GUILD`, attempt another change without it, and verify the denial response and unchanged database value.
 - Return an AniList HTTP failure or hold the response past the injected timeout. Both must complete the deferred response within the journey deadline.
+- Verify `/studio` and both ID and title searches for `/recommend` send their GraphQL queries to the local server and edit the deferred response when it returns HTTP 503.
 
 Every interaction asserts the actual callback/edit routes, acknowledgement type, initial visibility flags, and HTTP ordering. Acknowledgement must arrive within three seconds, and before an upstream request. Successful edits receive valid Discord message JSON from the recording server, not an empty object.
 

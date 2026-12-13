@@ -135,9 +135,8 @@ pub async fn dispatch_command(ctx: &CommandContext, interaction: &mut CommandInt
             .channel_id
             .send_message(&ctx.http, builder)
             .await;
-        if let Err(why) = msg {
-            println!("Error sending message: {why:?}");
-            tracing::info!("Cannot respond to slash command: {why}");
+        if msg.is_err() {
+            tracing::warn!("Could not send the unknown command response");
         }
     }
 }

@@ -12,9 +12,7 @@ use crate::{
         media_type::MediaType as Type, transformers::Transformers,
     },
     utils::{
-        fetch_by_arguments::{
-            fetch_by_id_with_client, fetch_by_name_with_client, fetch_by_raw_name,
-        },
+        fetch_by_arguments::{fetch_by_id, fetch_by_name, fetch_by_raw_name},
         redis::{check_cache, try_to_cache_response},
         requests::anilist::AniListClient,
     },
@@ -65,7 +63,7 @@ async fn fetch_from_network_and_cache(
     lookup_value: String,
     cache_key: String,
 ) -> Option<String> {
-    let response = match fetch_by_name_with_client(client, search_query, lookup_value).await {
+    let response = match fetch_by_name(client, search_query, lookup_value).await {
         Ok(data) => data,
         Err(err) => {
             error!(error = %err, "Failed to fetch AniList data by name");
@@ -139,8 +137,7 @@ pub async fn fetch<
     match response_config.get_argument() {
         Argument::Id(value) => {
             let fetched_data =
-                match fetch_by_id_with_client(client, response_config.get_id_query(), *value).await
-                {
+                match fetch_by_id(client, response_config.get_id_query(), *value).await {
                     Ok(data) => data,
                     Err(err) => {
                         error!(error = %err, id = *value, "Failed to fetch AniList data by id");
@@ -222,12 +219,8 @@ pub async fn fetch_character(
 ) -> Option<Character> {
     match response_config.get_argument() {
         Argument::Id(value) => {
-            let fetched_data = match fetch_by_id_with_client(
-                client,
-                response_config.get_id_query(),
-                *value,
-            )
-            .await
+            let fetched_data = match fetch_by_id(client, response_config.get_id_query(), *value)
+                .await
             {
                 Ok(data) => data,
                 Err(err) => {

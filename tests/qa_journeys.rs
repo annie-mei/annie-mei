@@ -195,13 +195,16 @@ impl Journey {
     }
 
     #[instrument(skip_all)]
-    async fn dispatch(&mut self, mut payload: Value, expected_upstream: bool) -> Value {
+    async fn dispatch(
+        &mut self,
+        mut payload: Value,
+        expected_upstream: Option<(&str, Value)>,
+    ) -> Value {
         self.sequence += 1;
         let id = 200000000000000000 + self.sequence;
         payload["id"] = json!(id.to_string());
         let component = payload["type"] == 3;
         let ephemeral = payload["data"]["name"] == "settings";
-        let search = payload["data"]["options"][0]["value"].clone();
         let interaction: Interaction =
             serde_json::from_value(payload).expect("interaction fixture");
         let started = Instant::now();
@@ -220,7 +223,7 @@ impl Journey {
         .expect("journey must complete within five seconds");
 
         let requests = std::mem::take(&mut *self.requests.lock().await);
-        let expected_count = if expected_upstream { 3 } else { 2 };
+        let expected_count = if expected_upstream.is_some() { 3 } else { 2 };
         assert_eq!(
             requests.len(),
             expected_count,
@@ -238,8 +241,8 @@ impl Journey {
         );
         let flags = requests[0].body["data"]["flags"].as_u64().unwrap_or(0);
         assert_eq!(flags, if ephemeral { 64 } else { 0 });
-        if expected_upstream {
-            assert_eq!(requests[1].body["variables"], json!({"search": search}));
+        if let Some((query_fragment, variables)) = expected_upstream {
+            assert_eq!(requests[1].body["variables"], variables);
             assert_eq!(requests[1].method, Method::POST);
             assert_eq!(
                 requests[1].path, "/graphql",
@@ -249,7 +252,7 @@ impl Journey {
                 requests[1].body["query"]
                     .as_str()
                     .expect("GraphQL query")
-                    .contains("Page")
+                    .contains(query_fragment)
             );
         }
         let edit = requests.last().expect("response edit");
@@ -318,7 +321,7 @@ fn content(response: &Value) -> &str {
 async fn settings_persist_into_anime_response_and_real_cache() {
     let mut journey = Journey::new(Upstream::Success).await;
     let opened = journey
-        .dispatch(command("settings", USER, None), false)
+        .dispatch(command("settings", USER, None), None)
         .await;
     assert!(content(&opened).contains("User: not set"));
     let title_button = opened["components"][0]["components"][1]["custom_id"]
@@ -326,14 +329,14 @@ async fn settings_persist_into_anime_response_and_real_cache() {
         .expect("title button");
     assert_eq!(title_button, "settings:category:title_display");
     let category = journey
-        .dispatch(component(USER, title_button, None, None), false)
+        .dispatch(component(USER, title_button, None, None), None)
         .await;
     let select = category["components"][1]["components"][0]["custom_id"]
         .as_str()
         .expect("user select");
     assert_eq!(select, "settings:set:user:title_display");
     let saved = journey
-        .dispatch(component(USER, select, Some("english"), None), false)
+        .dispatch(component(USER, select, Some("english"), None), None)
         .await;
     assert!(content(&saved).contains("Saved `english`"));
     // Independent SQL assertion: do not derive expected state through production resolvers.
@@ -341,11 +344,11 @@ async fn settings_persist_into_anime_response_and_real_cache() {
         .bind(USER).fetch_one(&journey.pool).await.expect("saved row");
     assert_eq!(stored, "english");
     let reopened = journey
-        .dispatch(command("settings", USER, None), false)
+        .dispatch(command("settings", USER, None), None)
         .await;
     assert!(content(&reopened).contains("Effective: `english` (English title) (user override)"));
     let category = journey
-        .dispatch(component(USER, title_button, None, None), false)
+        .dispatch(component(USER, title_button, None, None), None)
         .await;
     let options = category["components"][1]["components"][0]["options"]
         .as_array()
@@ -358,12 +361,15 @@ async fn settings_persist_into_anime_response_and_real_cache() {
     assert_eq!(selected, ["english"]);
 
     let anime = journey
-        .dispatch(command("anime", USER, Some("Hoshi no Tabi")), true)
+        .dispatch(
+            command("anime", USER, Some("Hoshi no Tabi")),
+            Some(("Page", json!({"search":"Hoshi no Tabi"}))),
+        )
         .await;
     assert_eq!(anime["embeds"][0]["title"], "Journey Among Stars");
     assert_eq!(anime["embeds"][0]["url"], "https://anilist.co/anime/900001");
     let other = journey
-        .dispatch(command("anime", OTHER_USER, Some("Hoshi no Tabi")), false)
+        .dispatch(command("anime", OTHER_USER, Some("Hoshi no Tabi")), None)
         .await;
     assert_eq!(
         other["embeds"][0]["title"], "Hoshi No Tabi",
@@ -403,13 +409,13 @@ async fn guild_settings_require_manage_guild_and_preserve_stored_value() {
     let mut journey = Journey::new(Upstream::Success).await;
     let control = "settings:set:guild:title_display";
     let allowed = journey
-        .dispatch(component(USER, control, Some("native"), Some(32)), false)
+        .dispatch(component(USER, control, Some("native"), Some(32)), None)
         .await;
     assert!(content(&allowed).contains("Saved `native`"));
     let denied = journey
         .dispatch(
             component(OTHER_USER, control, Some("english"), Some(0)),
-            false,
+            None,
         )
         .await;
     assert!(content(&denied).contains("You need the Manage Server permission"));
@@ -435,7 +441,10 @@ async fn guild_settings_require_manage_guild_and_preserve_stored_value() {
 async fn anime_upstream_failure_finishes_deferred_response() {
     let mut journey = Journey::new(Upstream::Unavailable).await;
     let response = journey
-        .dispatch(command("anime", USER, Some("qa unavailable anime")), true)
+        .dispatch(
+            command("anime", USER, Some("qa unavailable anime")),
+            Some(("Page", json!({"search":"qa unavailable anime"}))),
+        )
         .await;
     assert_eq!(content(&response), "I couldn't find that anime on AniList.");
     assert!(response.get("embeds").is_none());
@@ -447,9 +456,44 @@ async fn anime_upstream_failure_finishes_deferred_response() {
 async fn anime_upstream_timeout_finishes_deferred_response() {
     let mut journey = Journey::new(Upstream::Timeout).await;
     let response = journey
-        .dispatch(command("anime", USER, Some("qa timeout anime")), true)
+        .dispatch(
+            command("anime", USER, Some("qa timeout anime")),
+            Some(("Page", json!({"search":"qa timeout anime"}))),
+        )
         .await;
     // Preserve the current contract: timeouts and missing results share this copy.
     assert_eq!(content(&response), "I couldn't find that anime on AniList.");
     assert!(response.get("embeds").is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable services; run scripts/qa.sh"]
+#[instrument]
+async fn studio_and_recommendations_use_the_local_anilist_endpoint() {
+    let mut journey = Journey::new(Upstream::Unavailable).await;
+    let studio = journey
+        .dispatch(
+            command("studio", USER, Some("qa studio")),
+            Some(("Studio(search:", json!({"search":"qa studio"}))),
+        )
+        .await;
+    assert_eq!(
+        content(&studio),
+        "I couldn't reach AniList to look up that studio. Please try again shortly."
+    );
+
+    for (search, variables) in [
+        ("900002", json!({"id":900002})),
+        ("qa source", json!({"search":"qa source"})),
+    ] {
+        let mut payload = command("recommend", USER, Some(search));
+        payload["data"]["options"]
+            .as_array_mut()
+            .expect("command options")
+            .insert(0, json!({"name":"type", "type":3, "value":"anime"}));
+        let response = journey
+            .dispatch(payload, Some(("recommendations(", variables)))
+            .await;
+        assert_eq!(content(&response), "I couldn't find that anime on AniList.");
+    }
 }
