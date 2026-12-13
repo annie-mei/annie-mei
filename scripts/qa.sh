@@ -58,7 +58,8 @@ docker start "$redis_container" >/dev/null
 
 ready=false
 for _ in $(seq 1 60); do
-  if docker exec "$postgres_container" pg_isready -U annie_qa -d annie_mei >/dev/null 2>&1 \
+  # The temporary PostgreSQL initialization server accepts Unix sockets only.
+  if docker exec "$postgres_container" pg_isready -h 127.0.0.1 -U annie_qa -d annie_mei >/dev/null 2>&1 \
     && docker exec "$redis_container" redis-cli ping 2>/dev/null | grep -qx PONG; then
     ready=true
     break
