@@ -21,20 +21,21 @@ if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then dirty=tru
 printf 'qa_run_id=%s\nrevision=%s\nworktree_dirty=%s\nstarted_at=%s\n' \
   "$run_id" "$revision" "$dirty" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$results_dir/run.txt"
 
-postgres_created=false
-redis_created=false
+run_label="dev.annie-mei.qa-run=$run_id"
 cleanup() {
-  local status=$? cleanup_status=0
+  local status=$? cleanup_status=0 containers id
   trap - EXIT INT TERM
-  if [[ "$redis_created" == true ]]; then
-    docker rm --force --volumes "$redis_container" >/dev/null 2>&1 || cleanup_status=1
+  # A signal can arrive after Docker creates a container but before Bash records it.
+  if containers=$(docker ps -aq --no-trunc --filter "label=$run_label"); then
+    for id in $containers; do
+      docker rm --force --volumes "$id" >/dev/null || cleanup_status=1
+    done
+  else
+    cleanup_status=1
   fi
-  if [[ "$postgres_created" == true ]]; then
-    docker rm --force --volumes "$postgres_container" >/dev/null 2>&1 || cleanup_status=1
-  fi
-  if [[ "$cleanup_status" -ne 0 && "$status" -eq 0 ]]; then
-    echo "qa: failed to remove one or more disposable services" >&2
-    status=1
+  if [[ "$cleanup_status" -ne 0 ]]; then
+    echo "qa: cleanup failed for $run_label" >&2
+    if [[ "$status" -eq 0 ]]; then status=1; fi
   fi
   printf 'exit_status=%s\nfinished_at=%s\n' "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$results_dir/run.txt"
   exit "$status"
@@ -43,17 +44,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Record creation before starting: a start failure can leave a container behind.
 docker create --name "$postgres_container" \
   --env POSTGRES_HOST_AUTH_METHOD=trust \
-  --label "dev.annie-mei.qa-run=$run_id" --publish 127.0.0.1::5432 \
+  --label "$run_label" --publish 127.0.0.1::5432 \
   --env POSTGRES_USER=annie_qa --env POSTGRES_DB=annie_mei postgres:16-alpine >/dev/null
-postgres_created=true
 docker start "$postgres_container" >/dev/null
 docker create --name "$redis_container" \
-  --label "dev.annie-mei.qa-run=$run_id" --publish 127.0.0.1::6379 \
+  --label "$run_label" --publish 127.0.0.1::6379 \
   redis:7-alpine >/dev/null
-redis_created=true
 docker start "$redis_container" >/dev/null
 
 ready=false

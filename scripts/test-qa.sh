@@ -28,7 +28,15 @@ case "$1" in
   create)
     count=$(grep -c '^create ' "$QA_FAKE_LOG")
     [[ "${QA_FAIL_CREATE:-0}" -eq "$count" ]] && exit 42
+    name=$3
+    while [[ "$1" != --label ]]; do shift || exit 45; done
+    printf '%s %s\n' "$2" "$name" >> "$QA_FAKE_LOG.containers"
+    if [[ "${QA_TERM_CREATE:-0}" -eq "$count" ]]; then kill -TERM "$PPID"; fi
     printf 'container-id\n' ;;
+  ps)
+    [[ "${QA_FAIL_PS:-false}" == true ]] && exit 46
+    [[ "$*" == 'ps -aq --no-trunc --filter label=dev.annie-mei.qa-run='* ]] || exit 47
+    awk -v label="${5#label=}" '$1 == label {print $2}' "$QA_FAKE_LOG.containers" ;;
   start) [[ "${QA_FAIL_START:-false}" == true ]] && exit 43 || exit 0 ;;
   exec) [[ "$*" == *redis-cli* ]] && printf 'PONG\n'; exit 0 ;;
   port) [[ "$2" == *postgres* ]] && printf '127.0.0.1:15432\n' || printf '127.0.0.1:16379\n' ;;
@@ -50,11 +58,13 @@ EOF
 run_case() {
   local root=$1
   shift
+  printf 'dev.annie-mei.qa-run=other unrelated\n' > "$root/docker.log.containers"
   set +e
   (export QA_FAKE_LOG="$root/docker.log"; export PATH="$root/bin:$PATH"; "$@" "$root/scripts/qa.sh") >"$root/output.log" 2>&1
   CASE_STATUS=$?
   set -e
   CASE_RUN_FILE="$(find "$root/target/qa" -name run.txt -print -quit)"
+  if grep -q '^rm .*unrelated' "$root/docker.log"; then exit 1; fi
 }
 
 root=$(make_repo success); install_mocks "$root"
@@ -72,6 +82,26 @@ if grep -Eq 'ambient|^DATABASE_URL=|^DISCORD_TOKEN=|^HTTPS_PROXY=' "$root/cargo-
   exit 1
 fi
 test "$(grep -c '^rm --force --volumes annie-qa-' "$root/docker.log")" -eq 2
+
+for count in 1 2; do
+  root=$(make_repo "term-create-$count"); install_mocks "$root"
+  run_case "$root" env QA_TERM_CREATE="$count"
+  test "$CASE_STATUS" -eq 143; grep -qx 'exit_status=143' "$CASE_RUN_FILE"
+  run_id=$(sed -n 's/^qa_run_id=//p' "$CASE_RUN_FILE")
+  grep -Fxq "rm --force --volumes annie-qa-postgres-$run_id" "$root/docker.log"
+  if [[ "$count" -eq 2 ]]; then
+    grep -Fxq "rm --force --volumes annie-qa-redis-$run_id" "$root/docker.log"
+  fi
+done
+
+root=$(make_repo no-containers); install_mocks "$root"
+run_case "$root" env QA_FAIL_CREATE=1
+test "$CASE_STATUS" -eq 42
+if grep -q '^rm ' "$root/docker.log"; then exit 1; fi
+
+root=$(make_repo discovery-failure); install_mocks "$root"
+run_case "$root" env QA_FAIL_PS=true
+test "$CASE_STATUS" -eq 1; grep -qx 'exit_status=1' "$CASE_RUN_FILE"
 
 root=$(make_repo cargo-failure); install_mocks "$root"
 printf '23\n' > "$root/cargo-status"
