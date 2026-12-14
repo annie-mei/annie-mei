@@ -1,9 +1,9 @@
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use reqwest::Client;
 use serde_json::Value;
 use tracing::instrument;
+use url::Url;
 
 use crate::utils::tls::install_rustls_crypto_provider;
 
@@ -40,53 +40,63 @@ impl std::fmt::Display for AniListRequestError {
 impl std::error::Error for AniListRequestError {}
 
 const ANILIST_TIMEOUT_SECS: u64 = 10;
+const ANILIST_ENDPOINT: &str = "https://graphql.anilist.co/";
 
-static ANILIST_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
-    install_rustls_crypto_provider();
-
-    Client::builder()
-        .timeout(Duration::from_secs(ANILIST_TIMEOUT_SECS))
-        .build()
-        .map_err(|error| error.to_string())
-});
-
-#[instrument(name = "http.anilist.client", level = "trace")]
-fn get_client() -> Result<&'static Client, AniListRequestError> {
-    match &*ANILIST_CLIENT {
-        Ok(client) => Ok(client),
-        Err(error) => Err(AniListRequestError::ClientBuild(error.clone())),
-    }
+/// A reusable AniList transport. Clones share the underlying HTTP connection pool.
+#[derive(Clone)]
+pub struct AniListClient {
+    http: Client,
+    endpoint: Url,
 }
 
-#[instrument(
-    name = "http.anilist.send_request",
-    skip(json),
-    fields(endpoint = "https://graphql.anilist.co/")
-)]
-pub async fn send_request(json: Value) -> Result<String, AniListRequestError> {
-    let client = get_client()?;
+impl AniListClient {
+    /// Bind all queries to one endpoint and deadline, including local QA fixtures.
+    #[instrument(name = "http.anilist.client.new", skip(endpoint))]
+    pub fn new(endpoint: Url, timeout: Duration) -> Result<Self, AniListRequestError> {
+        install_rustls_crypto_provider();
 
-    let response = client
-        .post("https://graphql.anilist.co/")
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(json.to_string())
-        .send()
-        .await
-        .map_err(|error| AniListRequestError::RequestFailed(error.to_string()))?;
+        let http = Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|error| AniListRequestError::ClientBuild(error.to_string()))?;
 
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| AniListRequestError::ResponseBodyReadFailed(error.to_string()))?;
-
-    if !status.is_success() {
-        return Err(AniListRequestError::NonSuccessStatus {
-            status: status.as_u16(),
-            body,
-        });
+        Ok(Self { http, endpoint })
     }
 
-    Ok(body)
+    /// Use the public GraphQL endpoint with the bot's ten-second timeout.
+    #[instrument(name = "http.anilist.client.production")]
+    pub fn production() -> Result<Self, AniListRequestError> {
+        let endpoint = Url::parse(ANILIST_ENDPOINT)
+            .map_err(|error| AniListRequestError::ClientBuild(error.to_string()))?;
+        Self::new(endpoint, Duration::from_secs(ANILIST_TIMEOUT_SECS))
+    }
+
+    /// Return the raw response so each query can handle partial GraphQL results.
+    #[instrument(name = "http.anilist.send_request", skip(self, json))]
+    pub async fn send_request(&self, json: Value) -> Result<String, AniListRequestError> {
+        let response = self
+            .http
+            .post(self.endpoint.clone())
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .body(json.to_string())
+            .send()
+            .await
+            .map_err(|error| AniListRequestError::RequestFailed(error.to_string()))?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| AniListRequestError::ResponseBodyReadFailed(error.to_string()))?;
+
+        if !status.is_success() {
+            return Err(AniListRequestError::NonSuccessStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        Ok(body)
+    }
 }

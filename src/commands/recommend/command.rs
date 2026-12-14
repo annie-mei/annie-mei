@@ -1,5 +1,6 @@
 use crate::{
     commands::{
+        context::CommandContext,
         input_validation::validate_search_term,
         recommend::queries::{fetch_recommendations_by_id, fetch_recommendations_by_search},
         response::CommandResponse,
@@ -20,6 +21,7 @@ use crate::{
         formatter::{code, linker, remove_underscores_and_titlecase, titlecase},
         privacy::configure_sentry_scope,
         redis::{check_cache, try_to_cache_response},
+        requests::anilist::AniListClient,
         settings::resolve_title_display_preference,
         statics::{EMPTY_STR, NOT_FOUND_ANIME, NOT_FOUND_MANGA, NSFW_NOT_ALLOWED},
     },
@@ -33,7 +35,6 @@ use serenity::{
         CreateEmbed, CreateEmbedFooter, EditInteractionResponse,
     },
     builder::CreateCommand,
-    client::Context,
     model::application::CommandOptionType,
 };
 use tokio::task;
@@ -136,7 +137,7 @@ pub fn handle_recommend(
 }
 
 #[instrument(name = "command.recommend.run", skip(ctx, interaction))]
-pub async fn run(ctx: &Context, interaction: &mut CommandInteraction) {
+pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
     let _ = interaction.defer(&ctx.http).await;
 
     let Some((media_type, search_term)) = parse_recommend_options(&interaction.data.options) else {
@@ -170,7 +171,7 @@ pub async fn run(ctx: &Context, interaction: &mut CommandInteraction) {
     );
 
     let (fetch_result, title_preference) = tokio::join!(
-        fetch_recommendation_media(&search_term, media_type.clone()),
+        fetch_recommendation_media(&ctx.anilist, &search_term, media_type.clone()),
         resolve_title_display_preference(ctx, interaction.user.id, interaction.guild_id),
     );
     let (media, title_variant) = match fetch_result {
@@ -199,24 +200,26 @@ pub async fn run(ctx: &Context, interaction: &mut CommandInteraction) {
     };
 }
 
-#[instrument(name = "command.recommend.fetch", fields(media_type = ?media_type, search_len = search_term.len()))]
+#[instrument(name = "command.recommend.fetch", skip(client, search_term), fields(media_type = ?media_type, search_len = search_term.len()))]
 async fn fetch_recommendation_media(
+    client: &AniListClient,
     search_term: &str,
     media_type: MediaType,
 ) -> Option<(RecommendationMedia, TitleVariant)> {
     match search_term.parse::<u32>() {
-        Ok(id) => fetch_recommendation_media_by_id(id, media_type).await,
-        Err(_) => fetch_recommendation_media_by_search(search_term, media_type).await,
+        Ok(id) => fetch_recommendation_media_by_id(client, id, media_type).await,
+        Err(_) => fetch_recommendation_media_by_search(client, search_term, media_type).await,
     }
 }
 
-#[instrument(name = "command.recommend.fetch_by_id", fields(media_type = ?media_type, id = id))]
+#[instrument(name = "command.recommend.fetch_by_id", skip(client), fields(media_type = ?media_type, id = id))]
 async fn fetch_recommendation_media_by_id(
+    client: &AniListClient,
     id: u32,
     media_type: MediaType,
 ) -> Option<(RecommendationMedia, TitleVariant)> {
     let query = fetch_recommendations_by_id(anilist_type(&media_type));
-    let fetched_data = match fetch_by_id(query, id).await {
+    let fetched_data = match fetch_by_id(client, query, id).await {
         Ok(data) => data,
         Err(err) => {
             error!(error = %err, id = id, "Failed to fetch AniList recommendations by id");
@@ -237,8 +240,9 @@ async fn fetch_recommendation_media_by_id(
         .map(|media| (media, TitleVariant::Romaji))
 }
 
-#[instrument(name = "command.recommend.fetch_by_search", skip(search_term), fields(media_type = ?media_type, search_len = search_term.len()))]
+#[instrument(name = "command.recommend.fetch_by_search", skip(client, search_term), fields(media_type = ?media_type, search_len = search_term.len()))]
 async fn fetch_recommendation_media_by_search(
+    client: &AniListClient,
     search_term: &str,
     media_type: MediaType,
 ) -> Option<(RecommendationMedia, TitleVariant)> {
@@ -257,13 +261,23 @@ async fn fetch_recommendation_media_by_search(
         }
         Ok(Err(err)) => {
             info!("Cache miss for {:#?} with error {:#?}", cache_key, err);
-            fetch_recommendations_from_network_and_cache(query, search_term.to_string(), cache_key)
-                .await?
+            fetch_recommendations_from_network_and_cache(
+                client,
+                query,
+                search_term.to_string(),
+                cache_key,
+            )
+            .await?
         }
         Err(err) => {
             error!(error = %err, "Failed to read AniList recommendation cache");
-            fetch_recommendations_from_network_and_cache(query, search_term.to_string(), cache_key)
-                .await?
+            fetch_recommendations_from_network_and_cache(
+                client,
+                query,
+                search_term.to_string(),
+                cache_key,
+            )
+            .await?
         }
     };
     let response: SearchResponse<RecommendationMedia> = match serde_json::from_str(&fetched_data) {
@@ -279,15 +293,16 @@ async fn fetch_recommendation_media_by_search(
 
 #[instrument(
     name = "command.recommend.fetch_from_network_and_cache",
-    skip(query),
+    skip(client, query, search_term),
     fields(cache_key = %cache_key, lookup_len = search_term.len())
 )]
 async fn fetch_recommendations_from_network_and_cache(
+    client: &AniListClient,
     query: String,
     search_term: String,
     cache_key: String,
 ) -> Option<String> {
-    let response = match fetch_by_name(query, search_term).await {
+    let response = match fetch_by_name(client, query, search_term).await {
         Ok(data) => data,
         Err(err) => {
             error!(error = %err, "Failed to fetch AniList recommendations by search");

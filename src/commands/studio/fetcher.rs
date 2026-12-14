@@ -1,6 +1,6 @@
 use crate::{
     models::anilist_studio::Studio,
-    utils::requests::anilist::{AniListRequestError, send_request},
+    utils::requests::anilist::{AniListClient, AniListRequestError},
 };
 
 use serde::Deserialize;
@@ -83,10 +83,13 @@ struct GraphQlError {
     status: Option<u16>,
 }
 
-#[instrument(name = "anilist.studio.fetch", fields(search_len = search_term.len()))]
-pub async fn fetch_studio(search_term: &str) -> Result<Option<Studio>, StudioFetchError> {
+#[instrument(name = "anilist.studio.fetch", skip(client, search_term), fields(search_len = search_term.len()))]
+pub async fn fetch_studio(
+    client: &AniListClient,
+    search_term: &str,
+) -> Result<Option<Studio>, StudioFetchError> {
     let request = build_request(search_term);
-    parse_request_result(send_request(request).await)
+    parse_request_result(client.send_request(request).await)
 }
 
 #[instrument(name = "anilist.studio.parse_request_result", skip(result))]
