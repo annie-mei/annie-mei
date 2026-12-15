@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Lightweight post-startup launch monitor and bounded recovery planner for Annie Mei.
+"""Compact post-startup launch monitor and bounded recovery planner for Annie Mei.
 
-This script manages local JSON state for one deployment per revision and GitHub
-Actions workflow run without running a permanent service or storing credentials.
-Live external reads (GitHub, Sentry via Amp's Sentry connection, Discord smoke
-checks, Linear follow-ups, and authorized workflow dispatches) remain owned by
-the supervising Amp thread and are passed in as structured JSON evidence.
+Owns local per-launch JSON state without a permanent service or stored
+credentials. Live external reads/mutations (Amp's Sentry connection, GitHub
+runs/releases, Discord smoke checks, owner alerts, repair PRs/tags, rollback
+dispatches, and Linear follow-ups) remain owned by the supervising Amp thread.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 import tempfile
@@ -22,1368 +22,688 @@ from typing import Any
 REPOSITORY = "annie-mei/annie-mei"
 SENTRY_ORG = "annie-mei"
 SENTRY_PROJECT = "annie-mei"
-OBSERVATION_WINDOW_MINUTES = 30
-MAX_AUTOMATIC_REPAIRS = 2
+OBSERVATION_MINUTES = 30
+MAX_REPAIRS = 2
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+UPLOAD_TOKENS = {"SENTRY_AUTH_TOKEN", "sentry_upload_token", "release_upload_token"}
 
-AUTOMATION_OWNERSHIP = {
+OWNERSHIP = {
     "script": [
-        "Pre-deployment recovery plan validation (known-good artifact, data compatibility, rollback path, Sentry baseline)",
-        "Single-deployment tracking per revision and workflow run, ignoring cache builds and deduplicating events",
-        "Running-revision verification and smoke-test evidence evaluation (rejecting auth /healthz alone as bot readiness)",
-        "30-minute observation window evaluation against pre-deploy Sentry baseline (fail-closed on missing evidence)",
-        "Bounded recovery state machine (attributable regressions only, max 2 gated repairs, observation restart on redeploy, safe rollback vs. escalation)",
-        "Incident postmortem and single unassigned backlog prevention follow-up payload generation",
+        "Pre-deploy validation (pinned GitHub Release SHA256 digests, data compatibility, timestamped Sentry baseline)",
+        "Single-deployment tracking per commit:run_id (pinned identity, ignoring cache builds, deduplicating events)",
+        "Running-revision and affected command smoke checks (rejecting auth /healthz alone)",
+        "Full-window 30m rate-normalized error and traffic comparison against baseline (fail-closed on gaps or silence)",
+        "Bounded recovery (attributable only, max 2 registered repairs with fresh compatibility, safe rollback or escalation)",
+        "Postmortem Markdown and single unassigned backlog Linear prevention payload generation",
     ],
     "supervising_amp_thread": [
-        "Reading live Sentry baselines and observation snapshots through Amp's connected Sentry integration (never assuming SENTRY_AUTH_TOKEN upload credentials have read access)",
-        "Inspecting GitHub Actions workflow runs, job logs, release assets, and remote main via gh/GitHub API",
-        "Executing or collecting affected Discord command smoke-test evidence and verifying running revision evidence",
-        "Alerting the owner immediately on serious regressions or unsafe rollbacks",
-        "Implementing gated repair PRs, creating signed release tags, and dispatching build-release.yml (deploy with preserve_recovery=true or rollback) when authorized",
-        "Creating or reusing the single linked unassigned backlog prevention issue in Linear after an incident",
+        "Reading live Sentry baseline and release telemetry via Amp's Sentry connection (never SENTRY_AUTH_TOKEN)",
+        "Reading GitHub workflow runs/logs, release asset SHA256 digests, and running bot revision",
+        "Running or collecting affected Discord command smoke-test evidence",
+        "Alerting the owner immediately on serious regressions, failed rollbacks, or unsafe rollbacks",
+        "Landing gated repairs, tagging/dispatching builds, dispatching pinned rollbacks, and filing one unassigned Linear follow-up",
     ],
 }
 
 
 class MonitorError(ValueError):
-    """Raised when input evidence or state violates monitor invariants."""
+    pass
 
 
-def parse_timestamp(raw: str | None, *, default_now: datetime | None = None) -> datetime:
-    if raw is None:
-        return default_now or datetime.now(UTC)
+def parse_ts(raw: Any, field: str = "timestamp") -> datetime:
     if not isinstance(raw, str) or not raw.strip():
-        raise MonitorError("Timestamp must be a non-empty ISO-8601 string")
-    value = raw.strip()
-    if value.endswith("Z"):
-        value = value[:-1] + "+00:00"
+        raise MonitorError(f"{field} must be an explicit ISO-8601 timestamp with timezone")
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
     try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError as error:
-        raise MonitorError(f"Invalid ISO-8601 timestamp: {raw}") from error
-    if parsed.tzinfo is None:
-        raise MonitorError(f"Timestamp must include a timezone offset or Z: {raw}")
-    return parsed.astimezone(UTC)
+        dt = datetime.fromisoformat(s)
+    except ValueError as err:
+        raise MonitorError(f"Invalid {field}: {raw}") from err
+    if dt.tzinfo is None:
+        raise MonitorError(f"{field} must include timezone offset or Z: {raw}")
+    return dt.astimezone(UTC)
 
 
-def format_timestamp(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+def fmt_ts(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def read_json(path: str | Path) -> dict[str, Any]:
-    if str(path) == "-":
-        raw = sys.stdin.read()
-    else:
-        raw = Path(path).read_text(encoding="utf-8")
+    raw = sys.stdin.read() if str(path) == "-" else Path(path).read_text(encoding="utf-8")
     try:
         data = json.loads(raw)
-    except ValueError as error:
-        raise MonitorError(f"Invalid JSON input ({path}): {error}") from error
+    except ValueError as err:
+        raise MonitorError(f"Invalid JSON ({path}): {err}") from err
     if not isinstance(data, dict):
         raise MonitorError(f"JSON input ({path}) must be an object")
     return data
 
 
-def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+def save_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        json.dump(data, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-        temp_path = Path(handle.name)
-    temp_path.replace(path)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        tmp = Path(fh.name)
+    tmp.replace(path)
 
 
-def load_state(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        raise MonitorError(f"Monitor state file does not exist: {path}")
-    return read_json(path)
+def is_uint(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
-def require_non_empty_str(data: dict[str, Any], key: str, *, context: str = "") -> str:
-    value = data.get(key)
-    if not isinstance(value, str) or not value.strip():
-        prefix = f"{context}." if context else ""
-        raise MonitorError(f"Missing or empty string field: {prefix}{key}")
-    return value.strip()
+def norm_sha256(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    s = val.strip().removeprefix("sha256:").lower()
+    return s if SHA256_RE.fullmatch(s) else None
 
 
-def require_non_negative_int(data: dict[str, Any], key: str, *, context: str = "") -> int:
-    value = data.get(key)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        prefix = f"{context}." if context else ""
-        raise MonitorError(f"Field must be a non-negative integer: {prefix}{key}")
-    return value
-
-
-def validate_tag(tag: str, label: str = "tag") -> str:
-    if not TAG_RE.fullmatch(tag):
-        raise MonitorError(f"{label} must match vX.Y.Z: {tag}")
-    return tag
-
-
-def validate_sha(sha: str, label: str = "commit") -> str:
-    if not SHA_RE.fullmatch(sha):
-        raise MonitorError(f"{label} must be a 40-character lowercase hex SHA: {sha}")
-    return sha
-
-
-def expected_release_for_tag(tag: str) -> str:
-    validate_tag(tag)
-    return f"annie-mei@{tag.removeprefix('v')}"
-
-
-def validate_sentry_source(source: Any, *, context: str) -> tuple[str, list[str]]:
-    """Reject assumptions that a release upload token provides Sentry read access."""
-    blockers: list[str] = []
+def check_sentry_source(source: Any, ctx: str) -> tuple[str, list[str]]:
     if not isinstance(source, str) or not source.strip():
-        return "unknown", [f"{context}: Sentry read source is missing"]
-    normalized = source.strip()
-    if normalized in {"sentry_upload_token", "SENTRY_AUTH_TOKEN", "release_upload_token"}:
-        blockers.append(
-            f"{context}: release upload token cannot be assumed to have Sentry read permission; "
-            "use Amp's connected Sentry integration or an explicit read-verified source"
-        )
-    return normalized, blockers
+        return "unknown", [f"{ctx}: missing Sentry read source"]
+    val = source.strip()
+    if val in UPLOAD_TOKENS:
+        return val, [f"{ctx}: upload token ({val}) cannot be assumed to have Sentry read permission"]
+    return val, []
 
 
-def evaluate_rollback_readiness(predeploy: dict[str, Any]) -> dict[str, Any]:
+def eval_rollback(known_good: Any, rollback_path: Any, data_compat: Any) -> dict[str, Any]:
     blockers: list[str] = []
     unknowns: list[str] = []
-
-    known_good = predeploy.get("known_good")
-    if not isinstance(known_good, dict):
-        return {
-            "status": "blocked",
-            "safe_to_rollback": False,
-            "blockers": ["Missing known_good record"],
-            "unknowns": [],
-            "rollback_dispatch": None,
-        }
-
-    kg_tag = known_good.get("tag")
-    kg_commit = known_good.get("commit")
-    if not isinstance(kg_tag, str) or not TAG_RE.fullmatch(kg_tag):
-        blockers.append("known_good.tag must be a valid vX.Y.Z tag")
-    if not isinstance(kg_commit, str) or not SHA_RE.fullmatch(kg_commit):
-        blockers.append("known_good.commit must be a 40-character lowercase commit SHA")
-
-    assets = known_good.get("release_assets")
-    if not isinstance(assets, list):
-        blockers.append("known_good.release_assets must list retained release assets")
-        assets_set: set[str] = set()
-    else:
-        assets_set = {item for item in assets if isinstance(item, str)}
-    missing_assets = sorted({"annie-mei", "mei.jpg"} - assets_set)
-    if missing_assets:
-        blockers.append(
-            f"Known-good GitHub release is missing required assets: {', '.join(missing_assets)}"
-        )
-
-    rollback_path = predeploy.get("rollback_path")
-    if not isinstance(rollback_path, dict):
-        blockers.append("Missing rollback_path record")
-        rollback_path = {}
-
-    method = rollback_path.get("method")
-    if method not in {"workflow_rollback_dispatch", "host_recovery_snapshot"}:
-        blockers.append(
-            "rollback_path.method must be a durable path (workflow_rollback_dispatch or host_recovery_snapshot), "
-            "not startup-only temporary backups"
-        )
-    if rollback_path.get("relies_on_startup_backup_only") is True:
-        blockers.append(
-            "Startup-only backup is deleted on startup success and is not a durable post-deploy rollback path"
-        )
-    if rollback_path.get("verified_without_execution") is not True:
-        unknowns.append("Rollback path has not been verified without executing it")
-    if rollback_path.get("preserves_across_repairs") is not True:
-        blockers.append(
-            "Rollback path must preserve the pre-incident known-good artifact across repair attempts"
-        )
-
-    data_compat = predeploy.get("data_compatibility")
-    if not isinstance(data_compat, dict):
-        blockers.append("Missing data_compatibility assessment")
-        data_compat = {}
-
-    compat_status = data_compat.get("status")
-    if compat_status == "incompatible":
-        reason = data_compat.get("reason") or "irreversible migration or schema incompatibility"
-        blockers.append(f"Rollback is data-incompatible: {reason}")
-    elif compat_status == "unknown" or compat_status is None:
+    kg = known_good if isinstance(known_good, dict) else {}
+    rp = rollback_path if isinstance(rollback_path, dict) else {}
+    dc = data_compat if isinstance(data_compat, dict) else {}
+    tag, commit = kg.get("tag"), kg.get("commit")
+    if not isinstance(tag, str) or not TAG_RE.fullmatch(tag):
+        blockers.append("known_good.tag must match vX.Y.Z")
+    if not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
+        blockers.append("known_good.commit must be a 40-char lowercase SHA")
+    assets = kg.get("assets") if isinstance(kg.get("assets"), dict) else {}
+    bin_sha, img_sha = norm_sha256(assets.get("annie-mei")), norm_sha256(assets.get("mei.jpg"))
+    if not bin_sha:
+        blockers.append("known_good.assets['annie-mei'] must be a 64-char SHA256 digest")
+    if not img_sha:
+        blockers.append("known_good.assets['mei.jpg'] must be a 64-char SHA256 digest")
+    if rp.get("method") != "github_release_assets":
+        blockers.append("rollback_path.method must be 'github_release_assets'")
+    if rp.get("relies_on_startup_backup_only") is True:
+        blockers.append("Startup backups are deleted on startup success and are not a durable rollback path")
+    if rp.get("verified_without_execution") is not True:
+        unknowns.append("Rollback release assets and path are not verified without execution")
+    compat = dc.get("status")
+    if compat == "incompatible":
+        blockers.append(f"Rollback is data-incompatible: {dc.get('reason') or 'irreversible migration'}")
+    elif compat in {None, "unknown"}:
         unknowns.append("Data compatibility for rollback is unknown; treat rollback as unsafe")
-    elif compat_status != "compatible":
-        blockers.append(f"Invalid data_compatibility.status: {compat_status}")
-
-    if data_compat.get("has_new_migrations") is True and compat_status != "compatible":
-        if "Data compatibility for rollback is unknown; treat rollback as unsafe" not in unknowns and not any(
-            "data-incompatible" in item for item in blockers
-        ):
-            blockers.append("New database migrations require explicit rollback compatibility evidence")
-
+    elif compat != "compatible":
+        blockers.append(f"Invalid data_compatibility.status: {compat!r}")
     safe = not blockers and not unknowns
-    status = "blocked" if blockers else ("unknown" if unknowns else "ready")
-    rollback_dispatch = None
-    if isinstance(kg_tag, str) and TAG_RE.fullmatch(kg_tag):
-        rollback_dispatch = {
+    dispatch = None
+    if safe and isinstance(tag, str) and isinstance(commit, str) and bin_sha and img_sha:
+        dispatch = {
             "workflow": ".github/workflows/build-release.yml",
             "ref": "main",
             "inputs": {
-                "ref": kg_tag,
+                "ref": tag,
                 "operation": "rollback",
-                "preserve_recovery": "true",
+                "rollback_commit": commit,
+                "rollback_binary_sha256": bin_sha,
+                "rollback_image_sha256": img_sha,
             },
             "command": (
-                f"gh workflow run build-release.yml --repo github.com/{REPOSITORY} "
-                f"--ref main -f ref={kg_tag} -f operation=rollback -f preserve_recovery=true"
+                f"gh workflow run build-release.yml --repo github.com/{REPOSITORY} --ref main "
+                f"-f ref={tag} -f operation=rollback -f rollback_commit={commit} "
+                f"-f rollback_binary_sha256={bin_sha} -f rollback_image_sha256={img_sha}"
             ),
         }
-
     return {
-        "status": status,
+        "status": "blocked" if blockers else ("unknown" if unknowns else "ready"),
         "safe_to_rollback": safe,
         "blockers": blockers,
         "unknowns": unknowns,
-        "rollback_dispatch": rollback_dispatch,
+        "rollback_dispatch": dispatch,
     }
 
 
-def evaluate_baseline(baseline: Any) -> dict[str, Any]:
+def eval_baseline(baseline: Any, now: datetime) -> dict[str, Any]:
+    if not isinstance(baseline, dict):
+        return {"status": "unknown", "source": "unknown", "blockers": [], "unknowns": ["Missing Sentry baseline"]}
     blockers: list[str] = []
     unknowns: list[str] = []
-
-    if not isinstance(baseline, dict):
-        return {
-            "status": "unknown",
-            "blockers": [],
-            "unknowns": ["Missing pre-deploy Sentry baseline"],
-        }
-
-    org = baseline.get("organization")
-    project = baseline.get("project")
-    if org != SENTRY_ORG or project != SENTRY_PROJECT:
-        blockers.append(
-            f"Sentry baseline must target {SENTRY_ORG}/{SENTRY_PROJECT}, got {org}/{project}"
-        )
-
-    source, source_blockers = validate_sentry_source(
-        baseline.get("source"), context="sentry_baseline"
-    )
-    blockers.extend(source_blockers)
-
-    access = baseline.get("access_status")
-    if access != "verified":
-        unknowns.append(f"Sentry baseline read access is not verified (status={access!r})")
-
-    captured_at = baseline.get("captured_at")
+    if baseline.get("organization") != SENTRY_ORG or baseline.get("project") != SENTRY_PROJECT:
+        blockers.append(f"Sentry baseline must target {SENTRY_ORG}/{SENTRY_PROJECT}")
+    source, src_blk = check_sentry_source(baseline.get("source"), "sentry_baseline")
+    blockers.extend(src_blk)
+    if baseline.get("access_status") != "verified":
+        unknowns.append(f"Sentry baseline read access not verified ({baseline.get('access_status')!r})")
     try:
-        parse_timestamp(captured_at)
-    except MonitorError as error:
-        blockers.append(f"sentry_baseline.captured_at invalid: {error}")
+        if parse_ts(baseline.get("captured_at"), "sentry_baseline.captured_at") > now + timedelta(minutes=1):
+            blockers.append("sentry_baseline.captured_at is in the future")
+    except MonitorError as err:
+        blockers.append(str(err))
+    win = baseline.get("window_minutes")
+    if not (is_uint(win) and win > 0):
+        blockers.append("sentry_baseline.window_minutes must be a positive integer")
+    for k in ("error_events", "unresolved_issues", "traffic_events"):
+        if not is_uint(baseline.get(k)):
+            unknowns.append(f"sentry_baseline.{k} is missing or invalid")
+    return {"status": "blocked" if blockers else ("unknown" if unknowns else "ready"), "source": source, "blockers": blockers, "unknowns": unknowns}
 
-    for field in ("window_minutes", "error_events", "unresolved_issues"):
-        value = baseline.get(field)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            unknowns.append(f"sentry_baseline.{field} is missing or invalid")
 
-    traffic = baseline.get("traffic_events")
-    if traffic is not None and (isinstance(traffic, bool) or not isinstance(traffic, int) or traffic < 0):
-        blockers.append("sentry_baseline.traffic_events must be a non-negative integer or null")
+def alert(state: dict[str, Any], sev: str, code: str, summary: str, ts: datetime, key: str | None = None) -> dict[str, Any]:
+    item = {"severity": sev, "code": code, "summary": summary, "deployment_key": key, "created_at": fmt_ts(ts), "owner_action": "notify_owner_immediately" if sev == "critical" else "report_in_summary"}
+    state["alerts"].append(item)
+    return item
 
-    status = "blocked" if blockers else ("unknown" if unknowns else "ready")
-    return {
-        "status": status,
-        "source": source,
-        "blockers": blockers,
-        "unknowns": unknowns,
-    }
+
+def active_dep(state: dict[str, Any], requested: str | None = None) -> dict[str, Any]:
+    key = state.get("active_deployment_key")
+    if not key or key not in state["deployments"]:
+        raise MonitorError("No active tracked deployment")
+    if requested and requested != key:
+        raise MonitorError(f"Deployment {requested} is superseded (active: {key})")
+    return state["deployments"][key]
+
+
+def decide_recovery(state: dict[str, Any], dep: dict[str, Any], *, bot_down: bool, attributable: bool | None, reason: str) -> dict[str, Any]:
+    attempted = int(state["repairs_attempted"])
+    rem = max(0, MAX_REPAIRS - attempted)
+    rb = state["current_rollback_readiness"]
+    safe = bool(rb.get("safe_to_rollback"))
+    base = {"repairs_attempted": attempted, "repairs_remaining": rem, "safe_to_rollback": safe, "rollback_dispatch": None, "incident_required": True}
+    if dep["operation"] == "rollback":
+        return {**base, "decision": "escalate_rollback_failed", "safe_to_rollback": False, "repairs_remaining": 0, "reason": "Rollback deployment failed or regressed; stop automatic recovery and escalate to owner"}
+    if attributable is False:
+        return {**base, "decision": "escalate_non_attributable", "incident_required": False, "reason": f"Non-attributable incident ({reason}); factory policy forbids automatic repair of unrelated incidents"}
+    if attributable is None:
+        return {**base, "decision": "investigate_attribution", "reason": "Attribution is unknown; establish whether this deployment caused the regression before repair or rollback"}
+    if bot_down or attempted >= MAX_REPAIRS:
+        why = "bot is down" if bot_down else f"repair limit ({MAX_REPAIRS}) exhausted"
+        if safe:
+            return {**base, "decision": "rollback", "rollback_dispatch": rb["rollback_dispatch"], "reason": f"Authorized pinned rollback ({why}) to {state['predeploy']['known_good']['tag']}"}
+        detail = "; ".join(rb.get("blockers", []) + rb.get("unknowns", [])) or "rollback readiness not verified"
+        return {**base, "decision": "escalate_unsafe_rollback", "reason": f"Rollback unsafe ({why}): {detail}"}
+    return {**base, "decision": "repair", "repair_number": attempted + 1, "rollback_dispatch": rb["rollback_dispatch"] if safe else None, "reason": f"Attributable regression; plan gated repair #{attempted + 1}/{MAX_REPAIRS} with fresh data compatibility"}
+
+
+def merge_intervals(intervals: list[list[str]]) -> list[list[str]]:
+    pts = sorted((parse_ts(a), parse_ts(b)) for a, b in intervals)
+    out: list[tuple[datetime, datetime]] = []
+    for a, b in pts:
+        if not out or a > out[-1][1]:
+            out.append((a, b))
+        elif b > out[-1][1]:
+            out[-1] = (out[-1][0], b)
+    return [[fmt_ts(a), fmt_ts(b)] for a, b in out]
 
 
 def cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    now = parse_timestamp(args.now)
+    now = datetime.now(UTC) if args.now is None else parse_ts(args.now, "--now")
     spec = read_json(args.input)
-
-    ticket = require_non_empty_str(spec, "ticket")
-    repository = spec.get("repository", REPOSITORY)
-    if repository != REPOSITORY:
-        raise MonitorError(f"Unsupported repository: {repository} (expected {REPOSITORY})")
-
-    candidate = spec.get("candidate")
-    if not isinstance(candidate, dict):
-        raise MonitorError("Missing candidate object")
-    tag = validate_tag(require_non_empty_str(candidate, "tag", context="candidate"), "candidate.tag")
-    commit = validate_sha(
-        require_non_empty_str(candidate, "commit", context="candidate"), "candidate.commit"
-    )
-    expected_release = expected_release_for_tag(tag)
-    provided_release = candidate.get("sentry_release", expected_release)
-    if provided_release != expected_release:
-        raise MonitorError(
-            f"candidate.sentry_release ({provided_release}) must match {expected_release}"
-        )
-
-    rollback_eval = evaluate_rollback_readiness(spec)
-    baseline_eval = evaluate_baseline(spec.get("sentry_baseline"))
-
-    blockers = list(rollback_eval["blockers"]) + list(baseline_eval["blockers"])
-    unknowns = list(rollback_eval["unknowns"]) + list(baseline_eval["unknowns"])
-    predeploy_status = (
-        "blocked" if blockers else ("unknown" if unknowns else "ready")
-    )
-
-    state: dict[str, Any] = {
-        "schema_version": 1,
-        "ticket": ticket,
-        "repository": repository,
-        "created_at": format_timestamp(now),
-        "updated_at": format_timestamp(now),
-        "status": "ready_for_launch" if predeploy_status == "ready" else f"predeploy_{predeploy_status}",
-        "predeploy": {
-            "status": predeploy_status,
-            "blockers": blockers,
-            "unknowns": unknowns,
-            "known_good": spec.get("known_good"),
-            "data_compatibility": spec.get("data_compatibility"),
-            "rollback_path": spec.get("rollback_path"),
-            "rollback_readiness": rollback_eval,
-            "sentry_baseline": spec.get("sentry_baseline"),
-            "baseline_evaluation": baseline_eval,
-        },
+    ticket = spec.get("ticket")
+    if not isinstance(ticket, str) or not ticket.strip():
+        raise MonitorError("Missing ticket")
+    if spec.get("repository", REPOSITORY) != REPOSITORY:
+        raise MonitorError(f"Unsupported repository (expected {REPOSITORY})")
+    cand = spec.get("candidate") if isinstance(spec.get("candidate"), dict) else {}
+    tag, commit = cand.get("tag"), cand.get("commit")
+    if not isinstance(tag, str) or not TAG_RE.fullmatch(tag) or not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
+        raise MonitorError("candidate requires valid vX.Y.Z tag and 40-char commit SHA")
+    expected_rel = f"annie-mei@{tag[1:]}"
+    if cand.get("sentry_release", expected_rel) != expected_rel:
+        raise MonitorError(f"candidate.sentry_release must match {expected_rel}")
+    rb = eval_rollback(spec.get("known_good"), spec.get("rollback_path"), spec.get("data_compatibility"))
+    base = eval_baseline(spec.get("sentry_baseline"), now)
+    blockers, unknowns = rb["blockers"] + base["blockers"], rb["unknowns"] + base["unknowns"]
+    pre_status = "blocked" if blockers else ("unknown" if unknowns else "ready")
+    state = {
+        "schema_version": 2,
+        "ticket": ticket.strip(),
+        "repository": REPOSITORY,
+        "created_at": fmt_ts(now),
+        "updated_at": fmt_ts(now),
+        "status": "ready_for_launch" if pre_status == "ready" else f"predeploy_{pre_status}",
         "affected_commands": spec.get("affected_commands", []),
-        "max_automatic_repairs": MAX_AUTOMATIC_REPAIRS,
-        "observation_window_minutes": OBSERVATION_WINDOW_MINUTES,
+        "predeploy": {"status": pre_status, "blockers": blockers, "unknowns": unknowns, "known_good": spec.get("known_good"), "rollback_path": spec.get("rollback_path"), "data_compatibility": spec.get("data_compatibility"), "rollback_readiness": rb, "sentry_baseline": spec.get("sentry_baseline"), "baseline_evaluation": base},
+        "current_rollback_readiness": rb,
+        "planned_deployments": [{"role": "initial", "tag": tag, "commit": commit, "repair_number": 0, "run_id": None}],
         "repairs_attempted": 0,
+        "max_automatic_repairs": MAX_REPAIRS,
+        "observation_window_minutes": OBSERVATION_MINUTES,
         "active_deployment_key": None,
         "deployments": {},
         "seen_event_ids": [],
         "alerts": [],
         "incident": None,
-        "ownership": AUTOMATION_OWNERSHIP,
-        "initial_candidate": {
-            "tag": tag,
-            "commit": commit,
-            "sentry_release": expected_release,
-        },
+        "ownership": OWNERSHIP,
     }
-
-    write_json_atomic(Path(args.state), state)
-
-    result = {
-        "action": "init",
-        "predeploy_status": predeploy_status,
-        "state_status": state["status"],
-        "safe_to_rollback": rollback_eval["safe_to_rollback"],
-        "blockers": blockers,
-        "unknowns": unknowns,
-        "rollback_dispatch": rollback_eval["rollback_dispatch"],
-        "ownership": AUTOMATION_OWNERSHIP,
-    }
-    exit_code = {"ready": 0, "blocked": 1, "unknown": 2}[predeploy_status]
-    return result, exit_code
+    save_state(Path(args.state), state)
+    return {"action": "init", "predeploy_status": pre_status, "state_status": state["status"], "safe_to_rollback": rb["safe_to_rollback"], "blockers": blockers, "unknowns": unknowns, "rollback_dispatch": rb["rollback_dispatch"], "ownership": OWNERSHIP}, {"ready": 0, "blocked": 1, "unknown": 2}[pre_status]
 
 
-def classify_workflow_event(event: dict[str, Any]) -> tuple[str, str]:
-    workflow = event.get("workflow", ".github/workflows/build-release.yml")
-    if workflow not in {".github/workflows/build-release.yml", "build-release.yml"}:
-        return "ignored", f"Unrelated workflow: {workflow}"
-
-    event_name = event.get("event_name")
-    if event_name == "push":
-        return "ignored", "Push to main runs build-release.yml as a cache warmer, not a deployment"
-    if event_name != "workflow_dispatch":
-        return "ignored", f"Non-dispatch event ({event_name}) does not deploy a release"
-
-    requested_ref = str(event.get("requested_ref") or "")
-    tag = requested_ref.removeprefix("refs/tags/")
-    if not TAG_RE.fullmatch(tag):
-        return "ignored", f"Requested ref '{requested_ref}' is not a vX.Y.Z release tag (cache/build run)"
-
-    return "tracked", f"Release workflow_dispatch for {tag}"
-
-
-def build_deployment_key(commit: str, run_id: int) -> str:
-    return f"{commit}:{run_id}"
-
-
-def record_alert(
-    state: dict[str, Any],
-    *,
-    severity: str,
-    code: str,
-    summary: str,
-    timestamp: datetime,
-    deployment_key: str | None = None,
-) -> dict[str, Any]:
-    alert = {
-        "severity": severity,
-        "code": code,
-        "summary": summary,
-        "deployment_key": deployment_key,
-        "created_at": format_timestamp(timestamp),
-        "owner_action": "notify_owner_immediately" if severity == "critical" else "report_in_summary",
-    }
-    state["alerts"].append(alert)
-    return alert
+def cmd_plan_repair(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    now = datetime.now(UTC) if args.now is None else parse_ts(args.now, "--now")
+    path = Path(args.state)
+    state = read_json(path)
+    spec = read_json(args.input)
+    if state["status"] not in {"repair_required", "regression_detected", "deploy_failed"}:
+        raise MonitorError(f"Cannot plan repair in status '{state['status']}'")
+    if any(p["role"] == "repair" and p["run_id"] is None for p in state["planned_deployments"]):
+        raise MonitorError("A planned repair has not been dispatched/ingested yet")
+    next_num = state["repairs_attempted"] + 1
+    if next_num > MAX_REPAIRS:
+        a = alert(state, "critical", "repair_budget_exceeded", f"Repair limit ({MAX_REPAIRS}) already exhausted", now, state.get("active_deployment_key"))
+        save_state(path, state)
+        return {"action": "plan-repair", "disposition": "rejected", "alert": a, "state_status": state["status"]}, 1
+    tag, commit = spec.get("tag"), spec.get("commit")
+    if not isinstance(tag, str) or not TAG_RE.fullmatch(tag) or not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
+        raise MonitorError("Repair requires valid vX.Y.Z tag and 40-char commit SHA")
+    fresh_rb = eval_rollback(state["predeploy"].get("known_good"), state["predeploy"].get("rollback_path"), spec.get("data_compatibility"))
+    state["current_rollback_readiness"] = fresh_rb
+    state["repairs_attempted"] = next_num
+    state["planned_deployments"].append({"role": "repair", "tag": tag, "commit": commit, "repair_number": next_num, "run_id": None})
+    state["updated_at"] = fmt_ts(now)
+    save_state(path, state)
+    return {"action": "plan-repair", "disposition": "planned", "repair_number": next_num, "tag": tag, "commit": commit, "safe_to_rollback": fresh_rb["safe_to_rollback"], "rollback_blockers": fresh_rb["blockers"], "rollback_unknowns": fresh_rb["unknowns"]}, 0
 
 
 def cmd_ingest_event(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    now = parse_timestamp(args.now)
-    state_path = Path(args.state)
-    state = load_state(state_path)
-    event = read_json(args.input)
-
-    event_id = require_non_empty_str(event, "event_id")
+    now = datetime.now(UTC) if args.now is None else parse_ts(args.now, "--now")
+    path = Path(args.state)
+    state = read_json(path)
+    ev = read_json(args.input)
+    event_id = ev.get("event_id")
+    if not isinstance(event_id, str) or not event_id.strip():
+        raise MonitorError("Missing event_id")
     if event_id in state["seen_event_ids"]:
-        return {
-            "action": "ingest-event",
-            "disposition": "duplicate",
-            "event_id": event_id,
-            "active_deployment_key": state["active_deployment_key"],
-            "state_status": state["status"],
-        }, 0
-
+        return {"action": "ingest-event", "disposition": "duplicate", "event_id": event_id, "state_status": state["status"]}, 0
     state["seen_event_ids"].append(event_id)
-    state["updated_at"] = format_timestamp(now)
 
-    disposition, reason = classify_workflow_event(event)
-    if disposition == "ignored":
-        write_json_atomic(state_path, state)
-        return {
-            "action": "ingest-event",
-            "disposition": "ignored",
-            "reason": reason,
-            "event_id": event_id,
-            "active_deployment_key": state["active_deployment_key"],
-            "state_status": state["status"],
-        }, 0
+    wf = ev.get("workflow", ".github/workflows/build-release.yml")
+    tag = str(ev.get("requested_ref") or "").removeprefix("refs/tags/")
+    if wf not in {".github/workflows/build-release.yml", "build-release.yml"} or ev.get("event_name") != "workflow_dispatch" or not TAG_RE.fullmatch(tag):
+        state["updated_at"] = fmt_ts(now)
+        save_state(path, state)
+        return {"action": "ingest-event", "disposition": "ignored", "event_id": event_id, "state_status": state["status"]}, 0
 
-    run_id = require_non_negative_int(event, "run_id")
-    commit = validate_sha(require_non_empty_str(event, "commit"), "event.commit")
-    requested_ref = require_non_empty_str(event, "requested_ref")
-    tag = validate_tag(requested_ref.removeprefix("refs/tags/"), "requested_ref")
-    operation = event.get("operation", "deploy")
-    if operation not in {"deploy", "rollback"}:
-        raise MonitorError(f"Unsupported operation in event: {operation}")
+    run_id, commit, op, wf_status = ev.get("run_id"), ev.get("commit"), ev.get("operation", "deploy"), ev.get("workflow_status")
+    if not is_uint(run_id) or not isinstance(commit, str) or not SHA_RE.fullmatch(commit) or op not in {"deploy", "rollback"} or not isinstance(wf_status, str) or not wf_status.strip():
+        raise MonitorError("Invalid workflow event fields")
 
-    workflow_status = require_non_empty_str(event, "workflow_status")
-    conclusion = event.get("conclusion")
-    deploy_job_conclusion = event.get("deploy_job_conclusion")
-    started_at = parse_timestamp(event.get("started_at"), default_now=now)
-    completed_at_raw = event.get("completed_at")
-    completed_at = parse_timestamp(completed_at_raw) if completed_at_raw else None
+    dep_key = f"{commit}:{run_id}"
+    conclusion, deploy_job = ev.get("conclusion"), ev.get("deploy_job_conclusion")
+    started_at = parse_ts(ev["started_at"], "started_at") if ev.get("started_at") else now
+    completed_at = parse_ts(ev["completed_at"], "completed_at") if ev.get("completed_at") else None
+    alerts: list[dict[str, Any]] = []
 
-    deployment_key = build_deployment_key(commit, run_id)
-    existing = state["deployments"].get(deployment_key)
-
-    is_repair = bool(event.get("is_repair", False))
-    repair_number = event.get("repair_number")
-    if is_repair:
-        if operation != "deploy":
-            raise MonitorError("Repair deployment must use operation='deploy'")
-        if existing is None:
-            next_repair = state["repairs_attempted"] + 1
-            if repair_number is not None and repair_number != next_repair:
-                raise MonitorError(
-                    f"Expected repair_number {next_repair}, got {repair_number}"
-                )
-            if next_repair > state["max_automatic_repairs"]:
-                alert = record_alert(
-                    state,
-                    severity="critical",
-                    code="repair_budget_exceeded",
-                    summary=(
-                        f"Refused repair #{next_repair}: automatic repair cap "
-                        f"({state['max_automatic_repairs']}) already exhausted"
-                    ),
-                    timestamp=now,
-                    deployment_key=deployment_key,
-                )
-                write_json_atomic(state_path, state)
-                return {
-                    "action": "ingest-event",
-                    "disposition": "rejected",
-                    "reason": alert["summary"],
-                    "alert": alert,
-                    "state_status": state["status"],
-                }, 1
-            if event.get("preserve_recovery") is not True:
-                raise MonitorError(
-                    "Repair deployment must set preserve_recovery=true to protect the pre-incident recovery snapshot"
-                )
-            state["repairs_attempted"] = next_repair
-            repair_number = next_repair
-
-    if existing is None:
-        deployment: dict[str, Any] = {
-            "deployment_key": deployment_key,
-            "run_id": run_id,
-            "commit": commit,
-            "tag": tag,
-            "sentry_release": expected_release_for_tag(tag),
-            "operation": operation,
-            "is_repair": is_repair,
-            "repair_number": repair_number if is_repair else 0,
-            "preserve_recovery": bool(event.get("preserve_recovery", operation == "rollback")),
-            "workflow_status": workflow_status,
-            "conclusion": conclusion,
-            "deploy_job_conclusion": deploy_job_conclusion,
-            "sentry_release_step": event.get("sentry_release_step", "unknown"),
-            "sentry_symbols_step": event.get("sentry_symbols_step", "unknown"),
-            "recovery_snapshot_retained": event.get("recovery_snapshot_retained"),
-            "started_at": format_timestamp(started_at),
-            "completed_at": format_timestamp(completed_at) if completed_at else None,
-            "observation_started_at": None,
-            "observation_deadline_at": None,
-            "running_revision_verification": None,
-            "smoke_evidence": None,
-            "observations": [],
-            "seen_observation_ids": [],
-            "events": [event_id],
-            "status": "deploying",
-        }
-        state["deployments"][deployment_key] = deployment
+    if dep_key in state["deployments"]:
+        dep = state["deployments"][dep_key]
+        if op != dep["operation"] or tag != dep["tag"]:
+            raise MonitorError(f"Conflicting event metadata for {dep_key}: expected {dep['operation']} {dep['tag']}, got {op} {tag}")
+        dep["events"].append(event_id)
+        if dep_key != state["active_deployment_key"]:
+            state["updated_at"] = fmt_ts(now)
+            save_state(path, state)
+            return {"action": "ingest-event", "disposition": "stale_superseded", "deployment_key": dep_key, "state_status": state["status"]}, 0
+        changed = False
+        for k in ("sentry_release_step", "sentry_symbols_step"):
+            if k in ev and ev[k] is not None and ev[k] != dep.get(k):
+                dep[k] = ev[k]
+                changed = True
+                if k == "sentry_release_step" and ev[k] == "failure":
+                    alerts.append(alert(state, "warning", "sentry_release_step_failed", f"Sentry release step failed for {dep['sentry_release']}", now, dep_key))
+        if dep["workflow_status"] == "completed" and wf_status != "completed":
+            state["updated_at"] = fmt_ts(now)
+            save_state(path, state)
+            return {"action": "ingest-event", "disposition": "stale_transition", "deployment_key": dep_key, "alerts": alerts, "state_status": state["status"]}, 0
+        if dep["workflow_status"] == wf_status and dep["conclusion"] == conclusion and dep["deploy_job_conclusion"] == deploy_job:
+            state["updated_at"] = fmt_ts(now)
+            save_state(path, state)
+            return {"action": "ingest-event", "disposition": "evidence_updated" if changed else "duplicate_state", "deployment_key": dep_key, "alerts": alerts, "state_status": state["status"]}, 0
+        if dep["workflow_status"] == "completed":
+            raise MonitorError(f"Conflicting completion state for already-completed deployment {dep_key}")
+        dep["workflow_status"], dep["conclusion"], dep["deploy_job_conclusion"] = wf_status, conclusion, deploy_job
+        if completed_at and not dep["completed_at"]:
+            dep["completed_at"] = fmt_ts(completed_at)
     else:
-        deployment = existing
-        # Deduplicate repeated delivery of the same workflow state for one deployment.
-        if (
-            deployment["workflow_status"] == workflow_status
-            and deployment["conclusion"] == conclusion
-            and deployment["deploy_job_conclusion"] == deploy_job_conclusion
-        ):
-            deployment["events"].append(event_id)
-            write_json_atomic(state_path, state)
-            return {
-                "action": "ingest-event",
-                "disposition": "duplicate_state",
-                "deployment_key": deployment_key,
-                "event_id": event_id,
-                "state_status": state["status"],
-            }, 0
-        deployment["events"].append(event_id)
-        deployment["workflow_status"] = workflow_status
-        deployment["conclusion"] = conclusion
-        deployment["deploy_job_conclusion"] = deploy_job_conclusion
-        if completed_at:
-            deployment["completed_at"] = format_timestamp(completed_at)
-        if "sentry_release_step" in event:
-            deployment["sentry_release_step"] = event["sentry_release_step"]
-        if "sentry_symbols_step" in event:
-            deployment["sentry_symbols_step"] = event["sentry_symbols_step"]
-        if "recovery_snapshot_retained" in event:
-            deployment["recovery_snapshot_retained"] = event["recovery_snapshot_retained"]
-
-    previous_active = state["active_deployment_key"]
-    if previous_active and previous_active != deployment_key:
-        prev = state["deployments"].get(previous_active)
-        if prev and prev["status"] in {"deploying", "observing", "regression_detected"}:
-            prev["status"] = "superseded"
-    state["active_deployment_key"] = deployment_key
-
-    alerts_emitted: list[dict[str, Any]] = []
-    next_steps: list[str] = []
-
-    if workflow_status == "completed":
-        deploy_succeeded = conclusion == "success" and deploy_job_conclusion in {None, "success"}
-        if deploy_succeeded:
-            obs_start = completed_at or now
-            obs_deadline = obs_start + timedelta(minutes=state["observation_window_minutes"])
-            deployment["observation_started_at"] = format_timestamp(obs_start)
-            deployment["observation_deadline_at"] = format_timestamp(obs_deadline)
-            if operation == "rollback":
-                deployment["status"] = "rollback_deployed"
-                state["status"] = "verifying_rollback"
-                next_steps.append(
-                    "Verify restored running revision, smoke-test affected commands, and record rollback verification"
-                )
-            else:
-                deployment["status"] = "observing"
-                state["status"] = "observing"
-                next_steps.append(
-                    f"Verify running revision {tag} and affected command smoke tests, then observe Sentry release "
-                    f"{deployment['sentry_release']} until {deployment['observation_deadline_at']}"
-                )
-            if deployment["sentry_release_step"] == "failure":
-                alerts_emitted.append(
-                    record_alert(
-                        state,
-                        severity="warning",
-                        code="sentry_release_step_failed",
-                        summary=(
-                            f"Sentry release creation step failed for {deployment['sentry_release']} "
-                            "(continue-on-error); release-scoped telemetry may be incomplete"
-                        ),
-                        timestamp=now,
-                        deployment_key=deployment_key,
-                    )
-                )
+        if op == "rollback":
+            kg = state["predeploy"].get("known_good") or {}
+            if state["status"] != "rollback_required":
+                raise MonitorError(f"Unexpected rollback while status is '{state['status']}'")
+            if tag != kg.get("tag") or commit != kg.get("commit"):
+                raise MonitorError(f"Rollback ({tag}@{commit}) does not match known-good ({kg.get('tag')}@{kg.get('commit')})")
+            if not state["current_rollback_readiness"]["safe_to_rollback"]:
+                raise MonitorError("Rollback readiness is unsafe")
+            role, rep_num = "rollback", 0
         else:
-            deployment["status"] = "deploy_failed"
-            if operation == "rollback":
+            planned = next((p for p in reversed(state["planned_deployments"]) if p["tag"] == tag and p["commit"] == commit and p["run_id"] is None), None)
+            if planned is None:
+                raise MonitorError(f"Unplanned deployment {tag}@{commit} (run {run_id}) rejected; register repairs via plan-repair")
+            planned["run_id"] = run_id
+            role, rep_num = planned["role"], planned["repair_number"]
+        prev_key = state.get("active_deployment_key")
+        if prev_key and prev_key in state["deployments"] and state["deployments"][prev_key]["status"] not in {"healthy", "rolled_back"}:
+            state["deployments"][prev_key]["status"] = "superseded"
+        dep = {
+            "deployment_key": dep_key, "role": role, "repair_number": rep_num, "run_id": run_id, "commit": commit, "tag": tag,
+            "sentry_release": f"annie-mei@{tag[1:]}", "operation": op, "workflow_status": wf_status, "conclusion": conclusion,
+            "deploy_job_conclusion": deploy_job, "sentry_release_step": ev.get("sentry_release_step", "unknown"),
+            "sentry_symbols_step": ev.get("sentry_symbols_step", "unknown"), "started_at": fmt_ts(started_at),
+            "completed_at": fmt_ts(completed_at) if completed_at else None, "observation_started_at": None,
+            "observation_deadline_at": None, "covered_intervals": [], "running_revision_verification": None,
+            "smoke_evidence": None, "observations": [], "seen_observation_ids": [], "regression_locked": False,
+            "events": [event_id], "status": "deploying",
+        }
+        state["deployments"][dep_key] = dep
+        state["active_deployment_key"] = dep_key
+
+    recovery = None
+    if wf_status == "completed":
+        if conclusion == "success" and deploy_job in {None, "success"}:
+            if not dep["observation_started_at"]:
+                start = completed_at or now
+                dep["observation_started_at"] = fmt_ts(start)
+                dep["observation_deadline_at"] = fmt_ts(start + timedelta(minutes=OBSERVATION_MINUTES))
+            dep["status"] = "rollback_deployed" if op == "rollback" else "observing"
+            state["status"] = "verifying_rollback" if op == "rollback" else "observing"
+            if dep["sentry_release_step"] == "failure":
+                alerts.append(alert(state, "warning", "sentry_release_step_failed", f"Sentry release step failed for {dep['sentry_release']}", now, dep_key))
+        else:
+            dep["status"], dep["regression_locked"] = "deploy_failed", True
+            if op == "rollback":
                 state["status"] = "escalated"
-                alerts_emitted.append(
-                    record_alert(
-                        state,
-                        severity="critical",
-                        code="rollback_deploy_failed",
-                        summary=(
-                            f"Rollback workflow run {run_id} for {tag} failed "
-                            f"(conclusion={conclusion}, deploy={deploy_job_conclusion}); escalate to owner"
-                        ),
-                        timestamp=now,
-                        deployment_key=deployment_key,
-                    )
-                )
-                next_steps.append("Escalate immediately to owner for manual recovery decision")
+                alerts.append(alert(state, "critical", "rollback_deploy_failed", f"Rollback run {run_id} for {tag} failed", now, dep_key))
+                recovery = decide_recovery(state, dep, bot_down=True, attributable=True, reason="rollback workflow failed")
             else:
-                state["status"] = "deploy_failed"
-                alerts_emitted.append(
-                    record_alert(
-                        state,
-                        severity="critical",
-                        code="release_deploy_failed",
-                        summary=(
-                            f"Release workflow run {run_id} for {tag} failed "
-                            f"(conclusion={conclusion}, deploy={deploy_job_conclusion})"
-                        ),
-                        timestamp=now,
-                        deployment_key=deployment_key,
-                    )
-                )
-                next_steps.append(
-                    "Inspect ANNIE-161 startup rollback result; evaluate bounded repair or escalate if host state is degraded"
-                )
+                alerts.append(alert(state, "critical", "release_deploy_failed", f"Release run {run_id} for {tag} failed", now, dep_key))
+                bot_down = bool(ev.get("bot_down", False))
+                attr = ev.get("attributable", True if dep["role"] == "repair" else None)
+                if bot_down or (dep["role"] == "repair" and state["repairs_attempted"] >= MAX_REPAIRS):
+                    recovery = decide_recovery(state, dep, bot_down=bot_down, attributable=attr, reason=str(ev.get("attribution_reason") or "startup failed"))
+                    state["status"] = {"rollback": "rollback_required", "repair": "repair_required", "investigate_attribution": "regression_detected"}.get(recovery["decision"], "escalated")
+                else:
+                    state["status"] = "deploy_failed"
     else:
-        deployment["status"] = "deploying"
-        state["status"] = "deploying"
-        next_steps.append(f"Wait for workflow run {run_id} to complete")
+        dep["status"], state["status"] = "deploying", "deploying"
 
-    write_json_atomic(state_path, state)
-    return {
-        "action": "ingest-event",
-        "disposition": "tracked",
-        "deployment_key": deployment_key,
-        "deployment_status": deployment["status"],
-        "state_status": state["status"],
-        "restarted_observation": previous_active not in {None, deployment_key},
-        "observation_deadline_at": deployment["observation_deadline_at"],
-        "repairs_attempted": state["repairs_attempted"],
-        "alerts": alerts_emitted,
-        "next_steps": next_steps,
-    }, 0
-
-
-def get_active_deployment(state: dict[str, Any], deployment_key: str | None = None) -> dict[str, Any]:
-    key = deployment_key or state.get("active_deployment_key")
-    if not key or key not in state["deployments"]:
-        raise MonitorError("No active tracked deployment in monitor state")
-    return state["deployments"][key]
+    state["updated_at"] = fmt_ts(now)
+    save_state(path, state)
+    return {"action": "ingest-event", "disposition": "tracked", "deployment_key": dep_key, "role": dep["role"], "deployment_status": dep["status"], "state_status": state["status"], "observation_deadline_at": dep["observation_deadline_at"], "repairs_attempted": state["repairs_attempted"], "recovery": recovery, "alerts": alerts}, 0
 
 
 def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    now = parse_timestamp(args.now)
-    state_path = Path(args.state)
-    state = load_state(state_path)
-    deployment = get_active_deployment(state, args.deployment)
+    now = datetime.now(UTC) if args.now is None else parse_ts(args.now, "--now")
+    path = Path(args.state)
+    state = read_json(path)
+    dep = active_dep(state, args.deployment)
     payload = read_json(args.input)
-
-    reasons: list[str] = []
-    unknowns: list[str] = []
-
-    running_rev = payload.get("running_revision")
-    if not isinstance(running_rev, dict):
-        unknowns.append("Missing running_revision verification evidence")
-        rev_status = "unknown"
+    rev_fail, rev_unk, smk_fail, smk_unk = [], [], [], []
+    rev = payload.get("running_revision")
+    if not isinstance(rev, dict):
+        rev_unk.append("Missing running_revision evidence")
     else:
-        observed_tag = running_rev.get("observed_tag")
-        observed_version = running_rev.get("observed_version")
-        startup_ready = running_rev.get("startup_ready")
-        invocation_id = running_rev.get("invocation_id")
-        expected_version = deployment["tag"].removeprefix("v")
-
-        tag_present = isinstance(observed_tag, str) and bool(observed_tag.strip())
-        version_present = isinstance(observed_version, str) and bool(observed_version.strip())
-        if not tag_present and not version_present:
-            unknowns.append("Running revision tag and version are both missing")
-        else:
-            if tag_present and observed_tag != deployment["tag"]:
-                reasons.append(
-                    f"Running revision tag mismatch: expected {deployment['tag']}, observed {observed_tag!r}"
-                )
-            if version_present and observed_version != expected_version:
-                reasons.append(
-                    f"Running revision version mismatch: expected {expected_version}, observed {observed_version!r}"
-                )
-        if startup_ready is False:
-            reasons.append("Bot startup readiness (systemd active + migrations + Discord Ready) failed")
-        elif startup_ready is not True:
-            unknowns.append("Bot startup readiness confirmation is missing")
-        if not isinstance(invocation_id, str) or not invocation_id.strip():
-            unknowns.append("Missing systemd InvocationID for running bot process")
-        rev_status = "failed" if reasons else ("unknown" if unknowns else "verified")
+        obs_tag, obs_ver = rev.get("observed_tag"), rev.get("observed_version")
+        has_t = isinstance(obs_tag, str) and bool(obs_tag.strip())
+        has_v = isinstance(obs_ver, str) and bool(obs_ver.strip())
+        if not has_t and not has_v:
+            rev_unk.append("Missing observed_tag and observed_version")
+        if has_t and obs_tag != dep["tag"]:
+            rev_fail.append(f"Running tag mismatch: expected {dep['tag']}, got {obs_tag!r}")
+        if has_v and obs_ver != dep["tag"][1:]:
+            rev_fail.append(f"Running version mismatch: expected {dep['tag'][1:]}, got {obs_ver!r}")
+        if rev.get("startup_ready") is False:
+            rev_fail.append("Startup readiness failed")
+        elif rev.get("startup_ready") is not True:
+            rev_unk.append("Missing startup_ready confirmation")
+        if not isinstance(rev.get("invocation_id"), str) or not rev["invocation_id"].strip():
+            rev_unk.append("Missing systemd InvocationID")
+    rev_st = "failed" if rev_fail else ("unknown" if rev_unk else "verified")
 
     smoke = payload.get("smoke_tests")
-    smoke_reasons: list[str] = []
-    smoke_unknowns: list[str] = []
     if not isinstance(smoke, dict):
-        smoke_unknowns.append("Missing affected command smoke-test evidence")
-        smoke_status = "unverified"
+        smk_unk.append("Missing smoke_tests evidence")
     else:
-        auth_healthz_only = bool(smoke.get("auth_healthz_only", False))
-        commands = smoke.get("commands")
-        if auth_healthz_only:
-            smoke_unknowns.append(
-                "Auth /healthz alone is not bot readiness; affected Discord command smoke evidence is required"
-            )
-        if not isinstance(commands, list) or not commands:
-            smoke_unknowns.append("No affected command smoke-test results were recorded")
+        if smoke.get("auth_healthz_only") is True:
+            smk_unk.append("Auth /healthz alone is not bot readiness; run affected Discord command smoke checks")
+        cmds = smoke.get("commands")
+        if not isinstance(cmds, list) or not cmds:
+            smk_unk.append("No affected command smoke-test results recorded")
         else:
-            executed_names: set[str] = set()
-            for entry in commands:
-                if not isinstance(entry, dict):
-                    smoke_unknowns.append("Malformed smoke-test command entry")
+            seen: set[str] = set()
+            for item in cmds:
+                if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
+                    smk_unk.append("Malformed smoke-test entry")
                     continue
-                name = entry.get("name")
-                status = entry.get("status")
-                if not isinstance(name, str) or not name.strip():
-                    smoke_unknowns.append("Smoke-test entry missing command name")
-                    continue
-                executed_names.add(name)
-                if status == "failed":
-                    detail = entry.get("detail") or "command failed"
-                    smoke_reasons.append(f"Smoke test failed for {name}: {detail}")
-                elif status != "passed":
-                    smoke_unknowns.append(f"Smoke test for {name} is not verified (status={status!r})")
+                seen.add(item["name"])
+                if item.get("status") == "failed":
+                    smk_fail.append(f"Smoke test failed for {item['name']}: {item.get('detail') or 'failed'}")
+                elif item.get("status") != "passed":
+                    smk_unk.append(f"Smoke test for {item['name']} not passed ({item.get('status')!r})")
+            miss = sorted(set(state.get("affected_commands") or []) - seen)
+            if miss:
+                smk_unk.append(f"Missing smoke tests for affected commands: {', '.join(miss)}")
+    smk_st = "failed" if smk_fail else ("unverified" if smk_unk else "passed")
 
-            expected_commands = set(state.get("affected_commands") or [])
-            missing_commands = sorted(expected_commands - executed_names)
-            if missing_commands:
-                smoke_unknowns.append(
-                    f"Missing smoke-test evidence for affected commands: {', '.join(missing_commands)}"
-                )
+    dep["running_revision_verification"] = {"status": rev_st, "recorded_at": fmt_ts(now), "reasons": rev_fail, "unknowns": rev_unk}
+    dep["smoke_evidence"] = {"status": smk_st, "recorded_at": fmt_ts(now), "reasons": smk_fail, "unknowns": smk_unk}
+    alerts: list[dict[str, Any]] = []
+    if rev_st == "failed" or smk_st == "failed":
+        dep["regression_locked"] = True
+        alerts.append(alert(state, "critical", "verification_failed", "; ".join(rev_fail + smk_fail), now, dep["deployment_key"]))
+        dep["status"] = "rollback_verification_failed" if dep["operation"] == "rollback" else "regression_detected"
+        state["status"] = "escalated" if dep["operation"] == "rollback" else "regression_detected"
+    elif dep["operation"] == "rollback" and not dep["regression_locked"]:
+        dep["status"] = "rollback_verified" if (rev_st == "verified" and smk_st == "passed") else "rollback_unverified"
+        state["status"] = "rolled_back" if dep["status"] == "rollback_verified" else "verifying_rollback"
 
-        smoke_status = (
-            "failed"
-            if smoke_reasons
-            else ("unverified" if smoke_unknowns else "passed")
-        )
-
-    deployment["running_revision_verification"] = {
-        "status": rev_status,
-        "recorded_at": format_timestamp(now),
-        "evidence": running_rev,
-        "reasons": reasons,
-        "unknowns": unknowns,
-    }
-    deployment["smoke_evidence"] = {
-        "status": smoke_status,
-        "recorded_at": format_timestamp(now),
-        "evidence": smoke,
-        "reasons": smoke_reasons,
-        "unknowns": smoke_unknowns,
-    }
-
-    alerts_emitted: list[dict[str, Any]] = []
-    if rev_status == "failed" or smoke_status == "failed":
-        all_failures = reasons + smoke_reasons
-        alerts_emitted.append(
-            record_alert(
-                state,
-                severity="critical",
-                code="verification_failed",
-                summary="; ".join(all_failures),
-                timestamp=now,
-                deployment_key=deployment["deployment_key"],
-            )
-        )
-        if deployment["operation"] == "rollback":
-            deployment["status"] = "rollback_verification_failed"
-            state["status"] = "escalated"
-        else:
-            deployment["status"] = "regression_detected"
-            state["status"] = "regression_detected"
-    elif deployment["operation"] == "rollback" and rev_status == "verified" and smoke_status == "passed":
-        deployment["status"] = "rollback_verified"
-        state["status"] = "rolled_back"
-    elif deployment["operation"] == "rollback":
-        deployment["status"] = "rollback_unverified"
-        state["status"] = "verifying_rollback"
-
-    state["updated_at"] = format_timestamp(now)
-    write_json_atomic(state_path, state)
-
-    overall = (
-        "failed"
-        if (rev_status == "failed" or smoke_status == "failed")
-        else ("unverified" if (rev_status != "verified" or smoke_status != "passed") else "verified")
-    )
-    exit_code = {"verified": 0, "failed": 1, "unverified": 2}[overall]
-    return {
-        "action": "record-verification",
-        "deployment_key": deployment["deployment_key"],
-        "overall_status": overall,
-        "running_revision_status": rev_status,
-        "smoke_status": smoke_status,
-        "reasons": reasons + smoke_reasons,
-        "unknowns": unknowns + smoke_unknowns,
-        "alerts": alerts_emitted,
-        "state_status": state["status"],
-    }, exit_code
-
-
-def compute_recovery_decision(
-    state: dict[str, Any],
-    deployment: dict[str, Any],
-    *,
-    bot_down: bool,
-    attributable: bool | None,
-    attribution_reason: str,
-) -> dict[str, Any]:
-    rollback = state["predeploy"]["rollback_readiness"]
-    safe_rollback = bool(rollback.get("safe_to_rollback"))
-    repairs_attempted = int(state["repairs_attempted"])
-    max_repairs = int(state["max_automatic_repairs"])
-
-    if attributable is False:
-        return {
-            "decision": "escalate_non_attributable",
-            "reason": (
-                "Regression is not attributable to this deployment; factory authorization forbids "
-                f"automatic repair of unrelated pre-existing incidents ({attribution_reason})"
-            ),
-            "repairs_attempted": repairs_attempted,
-            "repairs_remaining": max(0, max_repairs - repairs_attempted),
-            "safe_to_rollback": safe_rollback,
-            "rollback_dispatch": None,
-            "incident_required": False,
-        }
-
-    if attributable is None:
-        return {
-            "decision": "investigate_attribution",
-            "reason": (
-                "Attribution is uncertain; verify whether the failure is caused by this deployment "
-                "before attempting automatic repair or rollback"
-            ),
-            "repairs_attempted": repairs_attempted,
-            "repairs_remaining": max(0, max_repairs - repairs_attempted),
-            "safe_to_rollback": safe_rollback,
-            "rollback_dispatch": None,
-            "incident_required": True,
-        }
-
-    if bot_down or repairs_attempted >= max_repairs:
-        trigger = (
-            "bot is down"
-            if bot_down
-            else f"automatic repair limit ({max_repairs}) exhausted"
-        )
-        if safe_rollback:
-            return {
-                "decision": "rollback",
-                "reason": (
-                    f"Triggering authorized data-compatible rollback ({trigger}) to "
-                    f"{state['predeploy']['known_good']['tag']}"
-                ),
-                "repairs_attempted": repairs_attempted,
-                "repairs_remaining": 0 if repairs_attempted >= max_repairs else max_repairs - repairs_attempted,
-                "safe_to_rollback": True,
-                "rollback_dispatch": rollback.get("rollback_dispatch"),
-                "incident_required": True,
-            }
-        return {
-            "decision": "escalate_unsafe_rollback",
-            "reason": (
-                f"Cannot roll back automatically ({trigger}): "
-                + "; ".join(rollback.get("blockers", []) + rollback.get("unknowns", []))
-            ),
-            "repairs_attempted": repairs_attempted,
-            "repairs_remaining": max(0, max_repairs - repairs_attempted),
-            "safe_to_rollback": False,
-            "rollback_dispatch": None,
-            "incident_required": True,
-        }
-
-    next_repair = repairs_attempted + 1
-    return {
-        "decision": "repair",
-        "repair_number": next_repair,
-        "reason": (
-            f"Attributable regression detected; authorized for gated repair #{next_repair} "
-            f"of {max_repairs} (deploy with preserve_recovery=true and restart 30-minute observation)"
-        ),
-        "repairs_attempted": repairs_attempted,
-        "repairs_remaining": max_repairs - repairs_attempted,
-        "safe_to_rollback": safe_rollback,
-        "rollback_dispatch": rollback.get("rollback_dispatch") if safe_rollback else None,
-        "incident_required": True,
-    }
-
-
-def evaluate_observation(
-    state: dict[str, Any],
-    deployment: dict[str, Any],
-    sample: dict[str, Any],
-    observed_at: datetime,
-) -> dict[str, Any]:
-    baseline = state["predeploy"]["sentry_baseline"] or {}
-    baseline_errors = baseline.get("error_events", 0)
-    baseline_issues = baseline.get("unresolved_issues", 0)
-
-    issues: list[str] = []
-    missing: list[str] = []
-    serious = False
-    bot_down = bool(sample.get("bot_down", False))
-
-    source, source_blockers = validate_sentry_source(sample.get("source"), context="observation")
-    if source_blockers:
-        missing.extend(source_blockers)
-
-    telemetry_status = sample.get("telemetry_status")
-    if telemetry_status != "available":
-        missing.append(f"Sentry telemetry unavailable (status={telemetry_status!r})")
-
-    observed_release = sample.get("sentry_release")
-    if observed_release != deployment["sentry_release"]:
-        missing.append(
-            f"Observation release ({observed_release!r}) does not match deployed release "
-            f"{deployment['sentry_release']}"
-        )
-
-    if deployment.get("sentry_release_step") == "failure":
-        missing.append(
-            "Build workflow Sentry release step failed; release-scoped Sentry comparison is unverified"
-        )
-
-    error_events = sample.get("error_events")
-    new_issues = sample.get("new_issues")
-    traffic_events = sample.get("traffic_events")
-    critical_errors = sample.get("critical_errors", 0)
-
-    if telemetry_status == "available":
-        if isinstance(error_events, bool) or not isinstance(error_events, int) or error_events < 0:
-            missing.append("Missing release error_events count")
-        if isinstance(new_issues, bool) or not isinstance(new_issues, int) or new_issues < 0:
-            missing.append("Missing release new_issues count")
-        if isinstance(traffic_events, bool) or not isinstance(traffic_events, int) or traffic_events < 0:
-            missing.append("Missing release traffic_events count")
-        elif traffic_events == 0:
-            missing.append(
-                "Zero observed traffic events for deployed release; silence is unverified, not healthy"
-            )
-
-    if bot_down:
-        serious = True
-        issues.append("Bot service is down or unresponsive")
-
-    if isinstance(critical_errors, int) and not isinstance(critical_errors, bool) and critical_errors > 0:
-        serious = True
-        issues.append(f"{critical_errors} critical/fatal Sentry error(s) in {deployment['sentry_release']}")
-
-    if isinstance(new_issues, int) and not isinstance(new_issues, bool) and new_issues > 0:
-        if new_issues > baseline_issues or baseline_issues == 0:
-            serious = True
-            issues.append(
-                f"{new_issues} new Sentry issue(s) in {deployment['sentry_release']} "
-                f"(baseline unresolved={baseline_issues})"
-            )
-
-    if isinstance(error_events, int) and not isinstance(error_events, bool):
-        error_threshold = max(3, baseline_errors * 2) if baseline_errors > 0 else 1
-        if error_events >= error_threshold:
-            serious = True
-            issues.append(
-                f"Release error volume ({error_events}) exceeded baseline threshold "
-                f"({error_threshold}; baseline={baseline_errors})"
-            )
-
-    if sample.get("service_active") is False:
-        serious = True
-        bot_down = True
-        issues.append("Systemd service is no longer active")
-
-    if sample.get("restarted_unexpectedly") is True:
-        serious = True
-        issues.append("Bot process restarted unexpectedly during observation window")
-
-    rev_check = deployment.get("running_revision_verification")
-    smoke_check = deployment.get("smoke_evidence")
-    if not rev_check or rev_check.get("status") != "verified":
-        if rev_check and rev_check.get("status") == "failed":
-            serious = True
-            issues.extend(rev_check.get("reasons", ["Running revision verification failed"]))
-        else:
-            missing.append("Running revision has not been verified")
-    if not smoke_check or smoke_check.get("status") != "passed":
-        if smoke_check and smoke_check.get("status") == "failed":
-            serious = True
-            issues.extend(smoke_check.get("reasons", ["Affected command smoke test failed"]))
-        else:
-            missing.append("Affected command smoke tests are unverified")
-
-    obs_start_raw = deployment.get("observation_started_at")
-    if not obs_start_raw:
-        raise MonitorError(
-            f"Deployment {deployment['deployment_key']} has not completed startup and opened an observation window"
-        )
-    obs_start = parse_timestamp(obs_start_raw)
-    if observed_at < obs_start:
-        raise MonitorError(
-            f"Observation timestamp ({format_timestamp(observed_at)}) precedes deployment observation start "
-            f"({obs_start_raw})"
-        )
-    deadline_raw = deployment.get("observation_deadline_at")
-    deadline = parse_timestamp(deadline_raw) if deadline_raw else obs_start + timedelta(
-        minutes=state["observation_window_minutes"]
-    )
-    window_complete = observed_at >= deadline
-
-    attributable = sample.get("attributable")
-    if attributable is not None and not isinstance(attributable, bool):
-        raise MonitorError("observation.attributable must be boolean or null")
-    attribution_reason = str(sample.get("attribution_reason") or "no attribution detail provided")
-
-    recovery = None
-    if serious:
-        verdict = "regression"
-        recovery = compute_recovery_decision(
-            state,
-            deployment,
-            bot_down=bot_down,
-            attributable=attributable,
-            attribution_reason=attribution_reason,
-        )
-    elif missing:
-        verdict = "unverified" if window_complete else "observing_unverified"
-    elif window_complete:
-        verdict = "healthy"
-    else:
-        verdict = "observing_healthy"
-
-    return {
-        "verdict": verdict,
-        "window_complete": window_complete,
-        "observed_at": format_timestamp(observed_at),
-        "observation_deadline_at": format_timestamp(deadline),
-        "remaining_seconds": max(0, int((deadline - observed_at).total_seconds())),
-        "source": source,
-        "serious_regression": serious,
-        "bot_down": bot_down,
-        "issues": issues,
-        "missing_evidence": missing,
-        "recovery": recovery,
-    }
+    state["updated_at"] = fmt_ts(now)
+    save_state(path, state)
+    overall = "failed" if (rev_st == "failed" or smk_st == "failed") else ("verified" if (rev_st == "verified" and smk_st == "passed") else "unverified")
+    return {"action": "record-verification", "deployment_key": dep["deployment_key"], "overall_status": overall, "running_revision_status": rev_st, "smoke_status": smk_st, "reasons": rev_fail + smk_fail, "unknowns": rev_unk + smk_unk, "alerts": alerts, "state_status": state["status"]}, {"verified": 0, "failed": 1, "unverified": 2}[overall]
 
 
 def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    now = parse_timestamp(args.now)
-    state_path = Path(args.state)
-    state = load_state(state_path)
-    deployment = get_active_deployment(state, args.deployment)
+    now = datetime.now(UTC) if args.now is None else parse_ts(args.now, "--now")
+    path = Path(args.state)
+    state = read_json(path)
+    dep = active_dep(state, args.deployment)
     sample = read_json(args.input)
+    obs_id = sample.get("observation_id")
+    if not isinstance(obs_id, str) or not obs_id.strip():
+        raise MonitorError("Missing observation_id")
+    if obs_id in dep["seen_observation_ids"]:
+        return {"action": "observe", "disposition": "duplicate", "observation_id": obs_id, "deployment_key": dep["deployment_key"], "state_status": state["status"]}, 0
 
-    obs_id = require_non_empty_str(sample, "observation_id")
-    if obs_id in deployment["seen_observation_ids"]:
-        return {
-            "action": "observe",
-            "disposition": "duplicate",
-            "observation_id": obs_id,
-            "deployment_key": deployment["deployment_key"],
-            "state_status": state["status"],
-        }, 0
+    observed_at = parse_ts(sample["observed_at"], "observed_at") if sample.get("observed_at") else now
+    attr = sample.get("attributable")
+    if attr is not None and not isinstance(attr, bool):
+        raise MonitorError("observation.attributable must be boolean or null")
+    attr_reason = str(sample.get("attribution_reason") or "no attribution detail provided")
 
-    observed_at = parse_timestamp(sample.get("observed_at"), default_now=now)
-    evaluation = evaluate_observation(state, deployment, sample, observed_at)
+    if dep["status"] == "deploy_failed":
+        bot_down = bool(sample.get("bot_down", False)) or sample.get("service_active") is False
+        startup_restored = sample.get("startup_rollback_restored") is True
+        rec = decide_recovery(state, dep, bot_down=bot_down, attributable=attr, reason=attr_reason)
+        state["status"] = {"rollback": "rollback_required", "repair": "repair_required", "investigate_attribution": "regression_detected"}.get(rec["decision"], "escalated")
+        dep["seen_observation_ids"].append(obs_id)
+        a = alert(state, "critical", f"failed_deploy_{rec['decision']}", rec["reason"], observed_at, dep["deployment_key"])
+        dep["observations"].append({"observation_id": obs_id, "observed_at": fmt_ts(observed_at), "verdict": "regression", "recovery": rec})
+        state["updated_at"] = fmt_ts(observed_at)
+        save_state(path, state)
+        return {"action": "observe", "disposition": "recorded", "observation_id": obs_id, "deployment_key": dep["deployment_key"], "state_status": state["status"], "evaluation": {"verdict": "regression", "bot_down": bot_down, "startup_rollback_restored": startup_restored, "recovery": rec, "issues": ["Deployment failed startup"], "missing_evidence": []}, "alerts": [a]}, 1
 
-    deployment["seen_observation_ids"].append(obs_id)
-    deployment["observations"].append(
-        {
-            "observation_id": obs_id,
-            "sample": sample,
-            "evaluation": evaluation,
-        }
-    )
+    if not dep.get("observation_started_at"):
+        raise MonitorError(f"Deployment {dep['deployment_key']} has not completed startup")
+    obs_start, deadline = parse_ts(dep["observation_started_at"]), parse_ts(dep["observation_deadline_at"])
+    if observed_at < obs_start:
+        raise MonitorError(f"observed_at ({fmt_ts(observed_at)}) precedes observation start ({fmt_ts(obs_start)})")
 
-    alerts_emitted: list[dict[str, Any]] = []
-    verdict = evaluation["verdict"]
-    if verdict == "regression":
-        deployment["status"] = "regression_detected"
-        recovery = evaluation["recovery"] or {}
-        decision = recovery.get("decision")
-        if decision == "rollback":
-            state["status"] = "rollback_required"
-        elif decision in {"escalate_unsafe_rollback", "escalate_non_attributable"}:
-            state["status"] = "escalated"
-        elif decision == "repair":
-            state["status"] = "repair_required"
-        else:
-            state["status"] = "regression_detected"
+    issues: list[str] = []
+    missing: list[str] = []
+    bot_down = bool(sample.get("bot_down", False)) or sample.get("service_active") is False
+    if bot_down:
+        issues.append("Bot service is down or inactive")
+    if sample.get("restarted_unexpectedly") is True:
+        issues.append("Bot restarted unexpectedly during observation window")
 
-        alerts_emitted.append(
-            record_alert(
-                state,
-                severity="critical",
-                code=f"regression_{decision or 'detected'}",
-                summary="; ".join(evaluation["issues"]) + f" -> {recovery.get('reason', '')}",
-                timestamp=observed_at,
-                deployment_key=deployment["deployment_key"],
-            )
-        )
-    elif verdict == "healthy":
-        if deployment["operation"] == "rollback":
-            deployment["status"] = "rollback_verified"
-            state["status"] = "rolled_back"
-        else:
-            deployment["status"] = "healthy"
-            state["status"] = "healthy"
-    elif verdict == "unverified":
-        if deployment["operation"] == "rollback":
-            deployment["status"] = "rollback_unverified"
+    base_eval = state["predeploy"]["baseline_evaluation"]
+    baseline = state["predeploy"].get("sentry_baseline") or {}
+    if base_eval["status"] != "ready":
+        missing.append(f"Pre-deploy Sentry baseline is not ready ({base_eval['status']})")
+    if dep.get("sentry_release_step") == "failure":
+        missing.append("Workflow Sentry release step failed; release-scoped telemetry is unverified")
+
+    source, src_blk = check_sentry_source(sample.get("source"), "observation")
+    missing.extend(src_blk)
+    telemetry_ok = not src_blk and sample.get("telemetry_status") == "available"
+    if sample.get("telemetry_status") != "available":
+        missing.append(f"Sentry telemetry unavailable ({sample.get('telemetry_status')!r})")
+    if sample.get("sentry_release") != dep["sentry_release"]:
+        telemetry_ok = False
+        missing.append(f"Observation release ({sample.get('sentry_release')!r}) does not match active {dep['sentry_release']}")
+
+    sample_mins = 0.0
+    cs = ce = obs_start
+    if telemetry_ok:
+        try:
+            ws, we = parse_ts(sample.get("window_start"), "window_start"), parse_ts(sample.get("window_end"), "window_end")
+            if ws >= we or we > observed_at or ws < obs_start:
+                raise MonitorError("Observation query interval [window_start, window_end] must lie within [observation_started_at, observed_at]")
+            sample_mins = (we - ws).total_seconds() / 60.0
+            cs, ce = ws, min(we, deadline)
+        except MonitorError as err:
+            telemetry_ok = False
+            missing.append(str(err))
+
+    traffic_cmp = None
+    if telemetry_ok:
+        errs, new_iss, crit, traffic = sample.get("error_events"), sample.get("new_issues"), sample.get("critical_errors", 0), sample.get("traffic_events")
+        if not is_uint(errs):
+            missing.append("Missing error_events")
+        if not is_uint(new_iss):
+            missing.append("Missing new_issues")
+        if not is_uint(traffic):
+            missing.append("Missing traffic_events")
+        elif traffic == 0:
+            missing.append("Zero observed traffic events; silence is unverified, not healthy")
+        if is_uint(errs) and is_uint(new_iss) and is_uint(traffic) and ce > cs:
+            dep["covered_intervals"] = merge_intervals(dep["covered_intervals"] + [[fmt_ts(cs), fmt_ts(ce)]])
+        if is_uint(crit) and crit > 0:
+            issues.append(f"{crit} critical/fatal Sentry error(s) in {dep['sentry_release']}")
+        if is_uint(new_iss) and new_iss > 0:
+            issues.append(f"{new_iss} new Sentry issue(s) introduced in {dep['sentry_release']}")
+        if base_eval["status"] == "ready" and sample_mins > 0:
+            bm = baseline["window_minutes"]
+            if is_uint(errs):
+                exp_e = baseline["error_events"] * (sample_mins / bm)
+                thr = max(3, math.ceil(exp_e * 2)) if baseline["error_events"] > 0 else 1
+                if errs >= thr:
+                    issues.append(f"Rate-normalized error spike: {errs} in {sample_mins:.1f}m (expected ~{exp_e:.2f}, threshold {thr})")
+            if is_uint(traffic):
+                exp_t = baseline["traffic_events"] * (sample_mins / bm)
+                ratio = (traffic / exp_t) if exp_t > 0 else None
+                traffic_cmp = {"observed_events": traffic, "expected_events": round(exp_t, 2), "ratio": round(ratio, 3) if ratio is not None else None}
+                if exp_t >= 4 and 0 < traffic < exp_t * 0.25:
+                    issues.append(f"Traffic collapse >75% below baseline ({traffic} vs expected ~{exp_t:.1f} in {sample_mins:.1f}m)")
+
+    rev_chk, smk_chk = dep.get("running_revision_verification"), dep.get("smoke_evidence")
+    if not rev_chk or rev_chk["status"] != "verified":
+        (issues.extend(rev_chk["reasons"]) if rev_chk and rev_chk["status"] == "failed" else missing.append("Running revision is not verified"))
+    if not smk_chk or smk_chk["status"] != "passed":
+        (issues.extend(smk_chk["reasons"]) if smk_chk and smk_chk["status"] == "failed" else missing.append("Affected command smoke tests are unverified"))
+
+    window_done = observed_at >= deadline
+    full_cov = any(parse_ts(a) <= obs_start and parse_ts(b) >= deadline for a, b in merge_intervals(dep["covered_intervals"]))
+    if window_done and not full_cov:
+        missing.append("Sentry samples do not cover the full 30-minute observation window without gaps")
+
+    serious = bool(issues) or bool(dep["regression_locked"])
+    if serious and not issues:
+        issues.append("Prior serious regression on this deployment remains unresolved until a new repair or verified rollback")
+
+    rec, alerts = None, []
+    if serious:
+        verdict = "regression"
+        dep["regression_locked"], dep["status"] = True, "regression_detected"
+        rec = decide_recovery(state, dep, bot_down=bot_down, attributable=attr, reason=attr_reason)
+        state["status"] = {"rollback": "rollback_required", "repair": "repair_required", "investigate_attribution": "regression_detected"}.get(rec["decision"], "escalated")
+        alerts.append(alert(state, "critical", f"regression_{rec['decision']}", f"{'; '.join(issues)} -> {rec['reason']}", observed_at, dep["deployment_key"]))
+    elif missing:
+        verdict = "unverified" if window_done else "observing_unverified"
+        if window_done:
+            dep["status"] = "rollback_unverified" if dep["operation"] == "rollback" else "unverified"
             state["status"] = "unverified"
-        else:
-            deployment["status"] = "unverified"
-            state["status"] = "unverified"
-        alerts_emitted.append(
-            record_alert(
-                state,
-                severity="warning",
-                code="observation_unverified",
-                summary="30-minute observation ended without complete evidence: "
-                + "; ".join(evaluation["missing_evidence"]),
-                timestamp=observed_at,
-                deployment_key=deployment["deployment_key"],
-            )
-        )
+            alerts.append(alert(state, "warning", "observation_unverified", "; ".join(missing), observed_at, dep["deployment_key"]))
+    elif window_done:
+        verdict = "healthy"
+        dep["status"] = "rollback_verified" if dep["operation"] == "rollback" else "healthy"
+        state["status"] = "rolled_back" if dep["operation"] == "rollback" else "healthy"
     else:
-        if deployment["operation"] == "rollback":
-            deployment["status"] = "rollback_deployed"
-            state["status"] = "verifying_rollback"
-        else:
-            deployment["status"] = "observing"
-            state["status"] = "observing"
+        verdict = "observing_healthy"
 
-    state["updated_at"] = format_timestamp(observed_at)
-    write_json_atomic(state_path, state)
-
-    exit_code = {
-        "healthy": 0,
-        "observing_healthy": 0,
-        "observing_unverified": 2,
-        "unverified": 2,
-        "regression": 1,
-    }[verdict]
-    return {
-        "action": "observe",
-        "disposition": "recorded",
-        "observation_id": obs_id,
-        "deployment_key": deployment["deployment_key"],
-        "state_status": state["status"],
-        "evaluation": evaluation,
-        "alerts": alerts_emitted,
-    }, exit_code
+    ev_out = {"verdict": verdict, "window_complete": window_done, "full_window_covered": full_cov, "covered_intervals": dep["covered_intervals"], "observed_at": fmt_ts(observed_at), "observation_deadline_at": fmt_ts(deadline), "remaining_seconds": max(0, int((deadline - observed_at).total_seconds())), "source": source, "traffic_comparison": traffic_cmp, "issues": issues, "missing_evidence": missing, "recovery": rec}
+    dep["seen_observation_ids"].append(obs_id)
+    dep["observations"].append({"observation_id": obs_id, "evaluation": ev_out})
+    state["updated_at"] = fmt_ts(observed_at)
+    save_state(path, state)
+    return {"action": "observe", "disposition": "recorded", "observation_id": obs_id, "deployment_key": dep["deployment_key"], "state_status": state["status"], "evaluation": ev_out, "alerts": alerts}, {"healthy": 0, "observing_healthy": 0, "observing_unverified": 2, "unverified": 2, "regression": 1}[verdict]
 
 
 def cmd_record_incident(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    now = parse_timestamp(args.now)
-    state_path = Path(args.state)
-    state = load_state(state_path)
-    details = read_json(args.input)
-
-    impact = require_non_empty_str(details, "impact")
-    root_cause = require_non_empty_str(details, "root_cause_or_uncertainty")
-    why_checks_missed = require_non_empty_str(details, "why_checks_missed")
-    recovery_verification = require_non_empty_str(details, "recovery_verification")
-    prevention_title = require_non_empty_str(details, "prevention_title")
-    prevention_summary = require_non_empty_str(details, "prevention_summary")
-    existing_followup_id = details.get("existing_prevention_issue_id")
-
-    timeline = details.get("timeline")
-    if not isinstance(timeline, list) or not timeline:
-        timeline = [
-            f"{state['created_at']}: Pre-deploy check recorded ({state['predeploy']['status']})"
-        ]
-        for key, dep in state["deployments"].items():
-            timeline.append(
-                f"{dep['started_at']}: {dep['operation']} {dep['tag']} (run {dep['run_id']}, key {key}) -> {dep['status']}"
-            )
-        for alert in state["alerts"]:
-            timeline.append(f"{alert['created_at']}: [{alert['severity']}] {alert['code']}: {alert['summary']}")
-
-    evidence = details.get("evidence")
-    if not isinstance(evidence, list) or not evidence:
-        evidence = [
-            f"Ticket: {state['ticket']}",
-            f"Initial candidate: {state['initial_candidate']['tag']} ({state['initial_candidate']['commit']})",
-            f"Known-good baseline: {state['predeploy']['known_good']['tag']} ({state['predeploy']['known_good']['commit']})",
-            f"Automatic repairs attempted: {state['repairs_attempted']}/{state['max_automatic_repairs']}",
-            f"Final monitor status: {state['status']}",
-        ]
-
-    markdown_lines = [
-        f"# Launch Incident Postmortem: {state['ticket']} ({state['initial_candidate']['tag']})",
-        "",
-        f"- Recorded at: {format_timestamp(now)}",
-        f"- Repository: `{state['repository']}`",
-        f"- Final status: `{state['status']}`",
-        f"- Repairs attempted: {state['repairs_attempted']}/{state['max_automatic_repairs']}",
-        "",
-        "## Impact",
-        impact,
-        "",
-        "## Timeline",
-        *[f"- {item}" for item in timeline],
-        "",
-        "## Evidence",
-        *[f"- {item}" for item in evidence],
-        "",
-        "## Root Cause or Uncertainty",
-        root_cause,
-        "",
-        "## Recovery Verification",
-        recovery_verification,
-        "",
-        "## Why Checks Missed It",
-        why_checks_missed,
-    ]
-    postmortem_markdown = "\n".join(markdown_lines) + "\n"
-
-    prevention_followup = {
-        "action": "reuse_existing" if existing_followup_id else "create_one_unassigned_backlog_issue",
-        "existing_issue_id": existing_followup_id,
-        "linear_issue_payload": {
-            "team": "Annie Mei",
-            "status": "Backlog",
-            "assignee": None,
-            "delegate": None,
-            "assigned_to_factory": False,
-            "related_issue": state["ticket"],
-            "title": prevention_title,
-            "description": (
-                f"{prevention_summary}\n\n"
-                f"Linked launch ticket: {state['ticket']}\n"
-                f"Why existing checks missed it: {why_checks_missed}"
-            ),
-        },
-        "max_followups_created": 1,
-    }
-
-    incident_record = {
-        "recorded_at": format_timestamp(now),
-        "impact": impact,
-        "timeline": timeline,
-        "evidence": evidence,
-        "root_cause_or_uncertainty": root_cause,
-        "recovery_verification": recovery_verification,
-        "why_checks_missed": why_checks_missed,
-        "postmortem_markdown": postmortem_markdown,
-        "prevention_followup": prevention_followup,
-    }
-    state["incident"] = incident_record
-    state["updated_at"] = format_timestamp(now)
-    write_json_atomic(state_path, state)
-
+    now = datetime.now(UTC) if args.now is None else parse_ts(args.now, "--now")
+    path = Path(args.state)
+    state = read_json(path)
+    if args.deployment:
+        active_dep(state, args.deployment)
+    d = read_json(args.input)
+    for k in ("impact", "root_cause_or_uncertainty", "recovery_verification", "why_checks_missed", "prevention_title", "prevention_summary"):
+        if not isinstance(d.get(k), str) or not d[k].strip():
+            raise MonitorError(f"Missing incident field: {k}")
+    timeline = d.get("timeline") or ([f"{state['created_at']}: Pre-deploy `{state['predeploy']['status']}`"] + [f"{x['started_at']}: {x['role']} {x['tag']} (run {x['run_id']}) -> {x['status']}" for x in state["deployments"].values()] + [f"{a['created_at']}: [{a['severity']}] {a['code']}: {a['summary']}" for a in state["alerts"]])
+    init_c, kg = state["planned_deployments"][0], state["predeploy"].get("known_good") or {}
+    evidence = d.get("evidence") or [f"Ticket: {state['ticket']}", f"Candidate: {init_c['tag']} ({init_c['commit']})", f"Known-good: {kg.get('tag')} ({kg.get('commit')})", f"Repairs: {state['repairs_attempted']}/{MAX_REPAIRS}", f"Final status: {state['status']}"]
+    md = "\n".join([f"# Launch Incident Postmortem: {state['ticket']} ({init_c['tag']})", "", f"- Recorded at: {fmt_ts(now)}", f"- Repository: `{state['repository']}`", f"- Final status: `{state['status']}`", f"- Repairs attempted: {state['repairs_attempted']}/{MAX_REPAIRS}", "", "## Impact", d["impact"].strip(), "", "## Timeline", *[f"- {i}" for i in timeline], "", "## Evidence", *[f"- {i}" for i in evidence], "", "## Root Cause or Uncertainty", d["root_cause_or_uncertainty"].strip(), "", "## Recovery Verification", d["recovery_verification"].strip(), "", "## Why Checks Missed It", d["why_checks_missed"].strip(), ""])
+    existing_id = d.get("existing_prevention_issue_id")
+    followup = {"action": "reuse_existing" if existing_id else "create_one_unassigned_backlog_issue", "existing_issue_id": existing_id, "max_followups_created": 1, "linear_issue_payload": {"team": "Annie Mei", "status": "Backlog", "assignee": None, "delegate": None, "assigned_to_factory": False, "related_issue": state["ticket"], "title": d["prevention_title"].strip(), "description": f"{d['prevention_summary'].strip()}\n\nLinked launch ticket: {state['ticket']}\nWhy checks missed it: {d['why_checks_missed'].strip()}"}}
+    state["incident"] = {"recorded_at": fmt_ts(now), "postmortem_markdown": md, "prevention_followup": followup}
+    state["updated_at"] = fmt_ts(now)
+    save_state(path, state)
     if args.postmortem_out:
-        out_path = Path(args.postmortem_out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(postmortem_markdown, encoding="utf-8")
-
-    return {
-        "action": "record-incident",
-        "ticket": state["ticket"],
-        "state_status": state["status"],
-        "prevention_followup": prevention_followup,
-        "postmortem_markdown": postmortem_markdown,
-    }, 0
+        out = Path(args.postmortem_out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(md, encoding="utf-8")
+    return {"action": "record-incident", "ticket": state["ticket"], "state_status": state["status"], "prevention_followup": followup, "postmortem_markdown": md}, 0
 
 
 def cmd_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    state = load_state(Path(args.state))
-    active_key = state.get("active_deployment_key")
-    active = state["deployments"].get(active_key) if active_key else None
-    summary = {
-        "action": "status",
-        "ticket": state["ticket"],
-        "repository": state["repository"],
-        "state_status": state["status"],
-        "predeploy_status": state["predeploy"]["status"],
-        "safe_to_rollback": state["predeploy"]["rollback_readiness"]["safe_to_rollback"],
-        "repairs_attempted": state["repairs_attempted"],
-        "max_automatic_repairs": state["max_automatic_repairs"],
-        "tracked_deployments": len(state["deployments"]),
-        "active_deployment_key": active_key,
-        "active_deployment_status": active["status"] if active else None,
-        "alert_count": len(state["alerts"]),
-        "has_incident": state["incident"] is not None,
-        "ownership": state["ownership"],
-    }
-    return summary, 0
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    for name, handler, extra in (
-        ("init", cmd_init, [("input", True, "Pre-deploy JSON evidence path (or - for stdin)")]),
-        ("ingest-event", cmd_ingest_event, [("input", True, "GitHub workflow event JSON path (or - for stdin)")]),
-        (
-            "record-verification",
-            cmd_record_verification,
-            [
-                ("input", True, "Running revision + smoke-test JSON path (or - for stdin)"),
-                ("deployment", False, "Optional deployment_key (defaults to active deployment)"),
-            ],
-        ),
-        (
-            "observe",
-            cmd_observe,
-            [
-                ("input", True, "Sentry/service observation JSON path (or - for stdin)"),
-                ("deployment", False, "Optional deployment_key (defaults to active deployment)"),
-            ],
-        ),
-        (
-            "record-incident",
-            cmd_record_incident,
-            [
-                ("input", True, "Incident details JSON path (or - for stdin)"),
-                ("postmortem-out", False, "Optional path to write the rendered Markdown postmortem"),
-            ],
-        ),
-        ("status", cmd_status, []),
-    ):
-        sub = subparsers.add_parser(name)
-        sub.add_argument("--state", required=True, help="Path to local launch monitor JSON state")
-        sub.add_argument(
-            "--now",
-            default=None,
-            help="Optional ISO-8601 UTC timestamp for deterministic/simulated clock evaluation",
-        )
-        for arg_name, required, help_text in extra:
-            sub.add_argument(f"--{arg_name}", required=required, help=help_text)
-        sub.set_defaults(handler=handler)
-
-    return parser
+    state = read_json(Path(args.state))
+    key = state.get("active_deployment_key")
+    dep = state["deployments"].get(key) if key else None
+    return {"action": "status", "ticket": state["ticket"], "state_status": state["status"], "predeploy_status": state["predeploy"]["status"], "safe_to_rollback": state["current_rollback_readiness"]["safe_to_rollback"], "repairs_attempted": state["repairs_attempted"], "max_automatic_repairs": MAX_REPAIRS, "tracked_deployments": len(state["deployments"]), "active_deployment_key": key, "active_deployment_status": dep["status"] if dep else None, "alert_count": len(state["alerts"]), "has_incident": state["incident"] is not None}, 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="command", required=True)
+    for name, fn, extras in (("init", cmd_init, [("input", True)]), ("plan-repair", cmd_plan_repair, [("input", True)]), ("ingest-event", cmd_ingest_event, [("input", True)]), ("record-verification", cmd_record_verification, [("input", True), ("deployment", False)]), ("observe", cmd_observe, [("input", True), ("deployment", False)]), ("record-incident", cmd_record_incident, [("input", True), ("deployment", False), ("postmortem-out", False)]), ("status", cmd_status, [])):
+        sub = subs.add_parser(name)
+        sub.add_argument("--state", required=True)
+        sub.add_argument("--now", default=None)
+        for flag, req in extras:
+            sub.add_argument(f"--{flag}", required=req)
+        sub.set_defaults(handler=fn)
     args = parser.parse_args(argv)
     try:
-        output, exit_code = args.handler(args)
-    except (MonitorError, OSError) as error:
-        print(json.dumps({"error": str(error)}, indent=2))
+        out, code = args.handler(args)
+    except (MonitorError, OSError) as err:
+        print(json.dumps({"error": str(err)}, indent=2))
         return 1
-    print(json.dumps(output, indent=2))
-    return exit_code
+    print(json.dumps(out, indent=2))
+    return code
 
 
 if __name__ == "__main__":

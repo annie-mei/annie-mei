@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline fixture-based rehearsal tests for launch_monitor.py with a simulated clock."""
+"""Offline fixture and simulated-clock rehearsal tests for launch_monitor.py."""
 
 import json
 import subprocess
@@ -9,940 +9,331 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("launch_monitor.py")
-SHA_KNOWN_GOOD = "a" * 40
-SHA_CANDIDATE = "b" * 40
-SHA_REPAIR_1 = "c" * 40
-SHA_REPAIR_2 = "d" * 40
-SHA_REPAIR_3 = "e" * 40
+SHA_KG = "a" * 40
+SHA_CAND = "b" * 40
+SHA_REP1 = "c" * 40
+SHA_REP2 = "d" * 40
+SHA_REP3 = "e" * 40
+BIN_SHA256 = "1" * 64
+IMG_SHA256 = "2" * 64
 
 
-def make_predeploy(
+def predeploy(
     *,
-    data_compat_status: str = "compatible",
-    data_compat_reason: str = "No irreversible migrations in candidate",
-    has_new_migrations: bool = False,
-    rollback_method: str = "workflow_rollback_dispatch",
-    relies_on_startup_backup_only: bool = False,
-    preserves_across_repairs: bool = True,
-    verified_without_execution: bool = True,
-    release_assets: list[str] | None = None,
-    baseline_source: str = "amp_sentry_mcp",
-    baseline_access: str = "verified",
+    compat_status: str = "compatible",
+    compat_reason: str = "No irreversible migrations",
+    rollback_method: str = "github_release_assets",
+    startup_backup_only: bool = False,
+    verified_without_exec: bool = True,
+    bin_sha: str | None = BIN_SHA256,
+    img_sha: str | None = IMG_SHA256,
+    baseline: dict | None = None,
+    omit_baseline: bool = False,
 ) -> dict:
-    return {
+    doc = {
         "ticket": "ANNIE-242",
         "repository": "annie-mei/annie-mei",
         "affected_commands": ["ping", "anime"],
-        "candidate": {
-            "tag": "v3.12.0",
-            "commit": SHA_CANDIDATE,
-            "sentry_release": "annie-mei@3.12.0",
-        },
+        "candidate": {"tag": "v3.12.0", "commit": SHA_CAND, "sentry_release": "annie-mei@3.12.0"},
         "known_good": {
             "tag": "v3.11.1",
-            "commit": SHA_KNOWN_GOOD,
-            "release_assets": ["annie-mei", "mei.jpg", "LICENSE"]
-            if release_assets is None
-            else release_assets,
+            "commit": SHA_KG,
+            "assets": {k: v for k, v in (("annie-mei", bin_sha), ("mei.jpg", img_sha)) if v is not None},
         },
-        "data_compatibility": {
-            "status": data_compat_status,
-            "has_new_migrations": has_new_migrations,
-            "reason": data_compat_reason,
-        },
+        "data_compatibility": {"status": compat_status, "reason": compat_reason},
         "rollback_path": {
             "method": rollback_method,
-            "relies_on_startup_backup_only": relies_on_startup_backup_only,
-            "preserves_across_repairs": preserves_across_repairs,
-            "verified_without_execution": verified_without_execution,
+            "relies_on_startup_backup_only": startup_backup_only,
+            "verified_without_execution": verified_without_exec,
         },
-        "sentry_baseline": {
+    }
+    if not omit_baseline:
+        doc["sentry_baseline"] = baseline or {
             "organization": "annie-mei",
             "project": "annie-mei",
-            "source": baseline_source,
-            "access_status": baseline_access,
+            "source": "amp_sentry_mcp",
+            "access_status": "verified",
             "captured_at": "2026-12-15T20:00:00Z",
             "window_minutes": 1440,
             "error_events": 0,
             "unresolved_issues": 0,
-            "traffic_events": 12,
+            "traffic_events": 480,
+        }
+    return doc
+
+
+def wf_event(
+    event_id: str,
+    *,
+    run_id: int,
+    commit: str,
+    ref: str,
+    event_name: str = "workflow_dispatch",
+    operation: str = "deploy",
+    status: str = "completed",
+    conclusion: str | None = "success",
+    deploy_job: str | None = "success",
+    started_at: str = "2026-12-15T20:02:00Z",
+    completed_at: str | None = "2026-12-15T20:05:00Z",
+    **extra,
+) -> dict:
+    return {
+        "event_id": event_id,
+        "workflow": ".github/workflows/build-release.yml",
+        "event_name": event_name,
+        "requested_ref": ref,
+        "run_id": run_id,
+        "commit": commit,
+        "operation": operation,
+        "workflow_status": status,
+        "conclusion": conclusion,
+        "deploy_job_conclusion": deploy_job,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        **extra,
+    }
+
+
+def verification(tag: str, invocation_id: str = "inv-1", *, healthz_only: bool = False, commands: list | None = None) -> dict:
+    return {
+        "running_revision": {"observed_tag": tag, "observed_version": tag[1:], "startup_ready": True, "invocation_id": invocation_id},
+        "smoke_tests": {
+            "auth_healthz_only": healthz_only,
+            "commands": [{"name": "ping", "status": "passed"}, {"name": "anime", "status": "passed"}] if commands is None else commands,
         },
     }
 
 
-class LaunchMonitorTest(unittest.TestCase):
+def obs_sample(
+    obs_id: str,
+    *,
+    observed_at: str,
+    window_start: str,
+    window_end: str,
+    release: str = "annie-mei@3.12.0",
+    errors: int = 0,
+    new_issues: int = 0,
+    traffic: int = 10,
+    **extra,
+) -> dict:
+    return {
+        "observation_id": obs_id,
+        "observed_at": observed_at,
+        "window_start": window_start,
+        "window_end": window_end,
+        "source": "amp_sentry_mcp",
+        "telemetry_status": "available",
+        "sentry_release": release,
+        "error_events": errors,
+        "new_issues": new_issues,
+        "traffic_events": traffic,
+        "service_active": True,
+        **extra,
+    }
+
+
+class LaunchMonitorTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
-        self.state = self.root / "monitor-state.json"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name) / "state.json"
 
     def tearDown(self) -> None:
-        self.temp.cleanup()
+        self.tmp.cleanup()
 
-    def run_cli(
-        self,
-        command: str,
-        *,
-        payload: dict | None = None,
-        now: str,
-        extra: list[str] | None = None,
-    ) -> tuple[int, dict]:
-        args = [
-            sys.executable,
-            str(SCRIPT),
-            command,
-            "--state",
-            str(self.state),
-            "--now",
-            now,
-        ]
-        stdin_text = None
+    def cli(self, cmd: str, *, payload: dict | None = None, now: str, extra: list[str] | None = None) -> tuple[int, dict]:
+        argv = [sys.executable, str(SCRIPT), cmd, "--state", str(self.state), "--now", now]
+        text = None
         if payload is not None:
-            args += ["--input", "-"]
-            stdin_text = json.dumps(payload)
+            argv += ["--input", "-"]
+            text = json.dumps(payload)
         if extra:
-            args += extra
-        proc = subprocess.run(
-            args,
-            input=stdin_text,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        self.assertTrue(
-            proc.stdout.strip(),
-            f"Expected JSON stdout for {command}; stderr={proc.stderr}",
-        )
+            argv += extra
+        proc = subprocess.run(argv, input=text, text=True, capture_output=True, check=False)
+        self.assertTrue(proc.stdout.strip(), f"Empty stdout for {cmd}; stderr={proc.stderr}")
         return proc.returncode, json.loads(proc.stdout)
 
-    def test_healthy_30_minute_launch_rehearsal(self) -> None:
-        code, init = self.run_cli(
-            "init", payload=make_predeploy(), now="2026-12-15T20:00:00Z"
-        )
+    def start_verified_launch(self, *, init_payload: dict | None = None) -> None:
+        self.cli("init", payload=init_payload or predeploy(), now="2026-12-15T20:00:00Z")
+        code, _ = self.cli("ingest-event", payload=wf_event("ev-1", run_id=200, commit=SHA_CAND, ref="v3.12.0"), now="2026-12-15T20:05:00Z")
         self.assertEqual(code, 0)
-        self.assertEqual(init["predeploy_status"], "ready")
+        code, _ = self.cli("record-verification", payload=verification("v3.12.0"), now="2026-12-15T20:06:00Z")
+        self.assertEqual(code, 0)
+
+    def test_healthy_full_window_and_cache_builds_ignored(self) -> None:
+        code, init = self.cli("init", payload=predeploy(), now="2026-12-15T20:00:00Z")
+        self.assertEqual(code, 0)
         self.assertTrue(init["safe_to_rollback"])
-        self.assertIn("script", init["ownership"])
-        self.assertIn("supervising_amp_thread", init["ownership"])
+        self.assertIn(BIN_SHA256, init["rollback_dispatch"]["command"])
 
-        # Push cache-warmer event on main must be ignored
-        code, cache_ev = self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-cache-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "push",
-                "requested_ref": "main",
-                "run_id": 100,
-                "commit": SHA_CANDIDATE,
-                "workflow_status": "completed",
-                "conclusion": "success",
-            },
-            now="2026-12-15T20:01:00Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(cache_ev["disposition"], "ignored")
+        # Push cache-warmer and non-tag dispatch are ignored.
+        for eid, evn, ref in (("c1", "push", "main"), ("c2", "workflow_dispatch", "main")):
+            code, res = self.cli("ingest-event", payload=wf_event(eid, run_id=99, commit=SHA_CAND, ref=ref, event_name=evn), now="2026-12-15T20:01:00Z")
+            self.assertEqual((code, res["disposition"]), (0, "ignored"))
 
-        # workflow_dispatch on main (non-tag) is also ignored
-        code, non_tag = self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-cache-2",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "main",
-                "run_id": 101,
-                "commit": SHA_CANDIDATE,
-                "workflow_status": "completed",
-                "conclusion": "success",
-            },
-            now="2026-12-15T20:01:30Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(non_tag["disposition"], "ignored")
+        # Track pinned initial deploy, then verify revision + smoke tests.
+        code, dep = self.cli("ingest-event", payload=wf_event("ev-1", run_id=200, commit=SHA_CAND, ref="v3.12.0"), now="2026-12-15T20:05:00Z")
+        self.assertEqual((code, dep["observation_deadline_at"]), (0, "2026-12-15T20:35:00Z"))
+        self.cli("record-verification", payload=verification("v3.12.0"), now="2026-12-15T20:06:00Z")
 
-        # Real release deploy completes at 20:05:00Z -> 30m deadline is 20:35:00Z
-        code, dep = self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-deploy-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.0",
-                "run_id": 200,
-                "commit": SHA_CANDIDATE,
-                "operation": "deploy",
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "sentry_release_step": "success",
-                "sentry_symbols_step": "success",
-                "recovery_snapshot_retained": True,
-                "started_at": "2026-12-15T20:02:00Z",
-                "completed_at": "2026-12-15T20:05:00Z",
-            },
-            now="2026-12-15T20:05:05Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(dep["disposition"], "tracked")
-        self.assertEqual(dep["observation_deadline_at"], "2026-12-15T20:35:00Z")
+        # Two contiguous 15m samples covering [20:05, 20:20] and [20:20, 20:35] establish full 30m health.
+        code, mid = self.cli("observe", payload=obs_sample("o1", observed_at="2026-12-15T20:20:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:20:00Z", traffic=6), now="2026-12-15T20:20:00Z")
+        self.assertEqual((code, mid["evaluation"]["verdict"]), (0, "observing_healthy"))
+        code, end = self.cli("observe", payload=obs_sample("o2", observed_at="2026-12-15T20:35:00Z", window_start="2026-12-15T20:20:00Z", window_end="2026-12-15T20:35:00Z", traffic=6), now="2026-12-15T20:35:00Z")
+        self.assertEqual((code, end["evaluation"]["verdict"], end["state_status"]), (0, "healthy", "healthy"))
 
-        # Record running revision + affected command smoke tests
-        code, ver = self.run_cli(
-            "record-verification",
-            payload={
-                "running_revision": {
-                    "observed_tag": "v3.12.0",
-                    "observed_version": "3.12.0",
-                    "startup_ready": True,
-                    "invocation_id": "inv-3120-aaa",
-                },
-                "smoke_tests": {
-                    "auth_healthz_only": False,
-                    "commands": [
-                        {"name": "ping", "status": "passed"},
-                        {"name": "anime", "status": "passed"},
-                    ],
-                },
-            },
-            now="2026-12-15T20:06:00Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(ver["overall_status"], "verified")
+    def test_lone_point_sample_at_minute_30_and_missing_evidence_stay_unverified(self) -> None:
+        # Reject upload-token read assumption, undated baseline, missing digest, and startup-only backup.
+        bad = predeploy(startup_backup_only=True, rollback_method="startup_backup_only", bin_sha="bad", baseline={"organization": "annie-mei", "project": "annie-mei", "source": "SENTRY_AUTH_TOKEN", "access_status": "verified", "window_minutes": 1440, "error_events": 0, "unresolved_issues": 0, "traffic_events": 10})
+        code, res = self.cli("init", payload=bad, now="2026-12-15T20:00:00Z")
+        self.assertEqual((code, res["predeploy_status"]), (1, "blocked"))
+        self.assertTrue(any("captured_at" in b for b in res["blockers"]))
+        self.assertTrue(any("upload token" in b for b in res["blockers"]))
 
-        # Mid-window observation at t+15m -> still observing_healthy
-        code, obs_mid = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-15m",
-                "observed_at": "2026-12-15T20:20:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.0",
-                "error_events": 0,
-                "new_issues": 0,
-                "critical_errors": 0,
-                "traffic_events": 9,
-                "service_active": True,
-            },
-            now="2026-12-15T20:20:00Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(obs_mid["evaluation"]["verdict"], "observing_healthy")
-        self.assertEqual(obs_mid["evaluation"]["remaining_seconds"], 900)
+        # Missing baseline at init must never yield healthy at observe.
+        self.start_verified_launch(init_payload=predeploy(omit_baseline=True))
+        code, res = self.cli("observe", payload=obs_sample("o-nobase", observed_at="2026-12-15T20:35:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:35:00Z"), now="2026-12-15T20:35:00Z")
+        self.assertEqual((code, res["evaluation"]["verdict"]), (2, "unverified"))
 
-        # End-of-window observation at t+30m -> healthy
-        code, obs_end = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-30m",
-                "observed_at": "2026-12-15T20:35:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.0",
-                "error_events": 0,
-                "new_issues": 0,
-                "critical_errors": 0,
-                "traffic_events": 24,
-                "service_active": True,
-            },
-            now="2026-12-15T20:35:00Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(obs_end["evaluation"]["verdict"], "healthy")
-        self.assertEqual(obs_end["state_status"], "healthy")
+        # Valid baseline: lone 1-minute sample at minute 30 is unverified (missing [20:05, 20:34]).
+        self.start_verified_launch()
+        code, res = self.cli("observe", payload=obs_sample("o-pt", observed_at="2026-12-15T20:35:00Z", window_start="2026-12-15T20:34:00Z", window_end="2026-12-15T20:35:00Z", traffic=2), now="2026-12-15T20:35:00Z")
+        self.assertEqual((code, res["evaluation"]["verdict"]), (2, "unverified"))
+        self.assertTrue(any("full 30-minute" in m for m in res["evaluation"]["missing_evidence"]))
 
-    def test_duplicate_events_and_observations_are_deduplicated(self) -> None:
-        self.run_cli("init", payload=make_predeploy(), now="2026-12-15T20:00:00Z")
+        # Pre-deploy window_start before observation_started_at is rejected as unverified.
+        code, pre_ws = self.cli("observe", payload=obs_sample("o-pre", observed_at="2026-12-15T20:35:00Z", window_start="2026-12-15T19:30:00Z", window_end="2026-12-15T20:35:00Z", traffic=10), now="2026-12-15T20:35:00Z")
+        self.assertEqual((code, pre_ws["evaluation"]["verdict"]), (2, "unverified"))
 
-        event = {
-            "event_id": "evt-dup-1",
-            "workflow": ".github/workflows/build-release.yml",
-            "event_name": "workflow_dispatch",
-            "requested_ref": "v3.12.0",
-            "run_id": 205,
-            "commit": SHA_CANDIDATE,
-            "workflow_status": "completed",
-            "conclusion": "success",
-            "deploy_job_conclusion": "success",
-            "completed_at": "2026-12-15T20:05:00Z",
-        }
-        code1, res1 = self.run_cli("ingest-event", payload=event, now="2026-12-15T20:05:01Z")
-        self.assertEqual(code1, 0)
-        self.assertEqual(res1["disposition"], "tracked")
+        # Auth /healthz alone + zero traffic silence are unverified.
+        self.cli("record-verification", payload=verification("v3.12.0", healthz_only=True, commands=[]), now="2026-12-15T20:35:01Z")
+        code, sil = self.cli("observe", payload=obs_sample("o-sil", observed_at="2026-12-15T20:35:05Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:35:00Z", traffic=0), now="2026-12-15T20:35:05Z")
+        self.assertEqual((code, sil["evaluation"]["verdict"]), (2, "unverified"))
+        self.assertTrue(any("silence is unverified" in m for m in sil["evaluation"]["missing_evidence"]))
 
-        # Exact duplicate event_id
-        code2, res2 = self.run_cli("ingest-event", payload=event, now="2026-12-15T20:05:02Z")
-        self.assertEqual(code2, 0)
-        self.assertEqual(res2["disposition"], "duplicate")
+    def test_rate_normalized_errors_independent_new_issues_traffic_collapse_and_wrong_release(self) -> None:
+        # 24 errors and 10 old unresolved issues over 1440m (0.5 errors/30m, 10 traffic/30m).
+        base = {"organization": "annie-mei", "project": "annie-mei", "source": "amp_sentry_mcp", "access_status": "verified", "captured_at": "2026-12-15T20:00:00Z", "window_minutes": 1440, "error_events": 24, "unresolved_issues": 10, "traffic_events": 480}
+        self.start_verified_launch(init_payload=predeploy(baseline=base))
 
-        # Different event_id delivering identical workflow state for same commit:run_id
-        event_redelivered = {**event, "event_id": "evt-dup-2"}
-        code3, res3 = self.run_cli(
-            "ingest-event", payload=event_redelivered, now="2026-12-15T20:05:03Z"
-        )
-        self.assertEqual(code3, 0)
-        self.assertEqual(res3["disposition"], "duplicate_state")
+        # Wrong-release Sentry errors must NOT trigger recovery.
+        code, wrong = self.cli("observe", payload=obs_sample("o-wrong", observed_at="2026-12-15T20:15:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:15:00Z", release="annie-mei@3.11.1", errors=99, new_issues=5, critical_errors=2, attributable=True), now="2026-12-15T20:15:00Z")
+        self.assertEqual((code, wrong["evaluation"]["verdict"], wrong["evaluation"]["recovery"]), (2, "observing_unverified", None))
 
-        # Duplicate observation_id is also ignored
-        sample = {
-            "observation_id": "obs-dup-1",
-            "observed_at": "2026-12-15T20:10:00Z",
-            "source": "amp_sentry_mcp",
-            "telemetry_status": "available",
-            "sentry_release": "annie-mei@3.12.0",
-            "error_events": 0,
-            "new_issues": 0,
-            "traffic_events": 5,
-        }
-        self.run_cli("observe", payload=sample, now="2026-12-15T20:10:00Z")
-        code4, res4 = self.run_cli("observe", payload=sample, now="2026-12-15T20:10:05Z")
-        self.assertEqual(code4, 0)
-        self.assertEqual(res4["disposition"], "duplicate")
+        # 20 errors in 30m vs 24/day baseline (~0.5 expected) triggers rate-normalized spike.
+        code, spike = self.cli("observe", payload=obs_sample("o-spike", observed_at="2026-12-15T20:35:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:35:00Z", errors=20, traffic=10, attributable=True), now="2026-12-15T20:35:00Z")
+        self.assertEqual((code, spike["evaluation"]["verdict"]), (1, "regression"))
+        self.assertTrue(any("Rate-normalized error spike" in i for i in spike["evaluation"]["issues"]))
 
-        _, st = self.run_cli("status", now="2026-12-15T20:10:06Z")
-        self.assertEqual(st["tracked_deployments"], 1)
+        # Sticky regression: a later clean full-window sample CANNOT clear regression without recovery.
+        code, sticky = self.cli("observe", payload=obs_sample("o-clean-later", observed_at="2026-12-15T20:36:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:35:00Z", errors=0, traffic=10, attributable=True), now="2026-12-15T20:36:00Z")
+        self.assertEqual((code, sticky["evaluation"]["verdict"]), (1, "regression"))
 
-    def test_missing_evidence_silence_healthz_only_and_upload_token_are_unverified_or_blocked(
-        self,
-    ) -> None:
-        # Pre-deploy rejects assuming SENTRY_AUTH_TOKEN upload token has read permission
-        # and rejects startup-only backup as a durable rollback path.
-        code, blocked_init = self.run_cli(
-            "init",
-            payload=make_predeploy(
-                baseline_source="SENTRY_AUTH_TOKEN",
-                relies_on_startup_backup_only=True,
-                rollback_method="startup_backup_only",
-            ),
-            now="2026-12-15T20:00:00Z",
-        )
+        # Fresh state: 1 new issue is caught even when baseline had 10 old unresolved issues.
+        self.start_verified_launch(init_payload=predeploy(baseline=base))
+        code, new_iss = self.cli("observe", payload=obs_sample("o-new", observed_at="2026-12-15T20:20:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:20:00Z", errors=1, new_issues=1, traffic=5, attributable=True), now="2026-12-15T20:20:00Z")
+        self.assertEqual((code, new_iss["evaluation"]["verdict"]), (1, "regression"))
+
+        # Fresh state: >75% traffic collapse vs baseline (1 event vs ~10 expected) flags regression.
+        self.start_verified_launch(init_payload=predeploy(baseline=base))
+        code, drop = self.cli("observe", payload=obs_sample("o-drop", observed_at="2026-12-15T20:35:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:35:00Z", errors=0, new_issues=0, traffic=1, attributable=True), now="2026-12-15T20:35:00Z")
+        self.assertEqual((code, drop["evaluation"]["verdict"]), (1, "regression"))
+        self.assertTrue(any("Traffic collapse" in i for i in drop["evaluation"]["issues"]))
+
+    def test_event_pinning_dedup_evidence_merge_and_stale_guards(self) -> None:
+        self.cli("init", payload=predeploy(), now="2026-12-15T20:00:00Z")
+        # Unplanned release tag cannot hijack the pinned launch.
+        code, bad = self.cli("ingest-event", payload=wf_event("ev-rogue", run_id=201, commit=SHA_REP1, ref="v3.12.1"), now="2026-12-15T20:02:00Z")
         self.assertEqual(code, 1)
-        self.assertEqual(blocked_init["predeploy_status"], "blocked")
-        self.assertFalse(blocked_init["safe_to_rollback"])
-        self.assertTrue(any("upload token" in b for b in blocked_init["blockers"]))
-        self.assertTrue(any("durable path" in b for b in blocked_init["blockers"]))
+        self.assertIn("Unplanned deployment", bad["error"])
 
-        # Reset with valid predeploy, then check auth /healthz-only smoke + zero traffic silence
-        code, _ = self.run_cli("init", payload=make_predeploy(), now="2026-12-15T20:00:00Z")
+        # Complete initial deploy, then merge newly discovered sentry_release_step='failure' without resetting deadline.
+        _, dep = self.cli("ingest-event", payload=wf_event("ev-done", run_id=200, commit=SHA_CAND, ref="v3.12.0"), now="2026-12-15T20:05:00Z")
+        orig_deadline = dep["observation_deadline_at"]
+        code, merged = self.cli("ingest-event", payload=wf_event("ev-enrich", run_id=200, commit=SHA_CAND, ref="v3.12.0", sentry_release_step="failure"), now="2026-12-15T20:07:00Z")
+        self.assertEqual((code, merged["disposition"], merged["alerts"][0]["code"]), (0, "evidence_updated", "sentry_release_step_failed"))
+
+        # Delayed in_progress event after completion does not reset observation.
+        code, stale = self.cli("ingest-event", payload=wf_event("ev-late-inprog", run_id=200, commit=SHA_CAND, ref="v3.12.0", status="in_progress", conclusion=None, deploy_job=None, completed_at=None), now="2026-12-15T20:08:00Z")
+        self.assertEqual((code, stale["disposition"]), (0, "stale_transition"))
+        # Duplicate event_id is ignored; observation deadline stayed intact.
+        code, dup = self.cli("ingest-event", payload=wf_event("ev-done", run_id=200, commit=SHA_CAND, ref="v3.12.0"), now="2026-12-15T20:09:00Z")
+        self.assertEqual((code, dup["disposition"]), (0, "duplicate"))
+        state_data = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(state_data["deployments"][f"{SHA_CAND}:200"]["observation_deadline_at"], orig_deadline)
+
+    def test_two_repairs_rollback_verification_postmortem_and_superseded_rejection(self) -> None:
+        self.start_verified_launch()
+        old_key = f"{SHA_CAND}:200"
+
+        # Initial regression -> repair #1.
+        code, r1 = self.cli("observe", payload=obs_sample("o1", observed_at="2026-12-15T20:10:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:10:00Z", errors=3, new_issues=1, attributable=True), now="2026-12-15T20:10:00Z")
+        self.assertEqual((code, r1["evaluation"]["recovery"]["decision"]), (1, "repair"))
+        code, p1 = self.cli("plan-repair", payload={"tag": "v3.12.1", "commit": SHA_REP1, "data_compatibility": {"status": "compatible", "reason": "Code-only fix"}}, now="2026-12-15T20:15:00Z")
+        self.assertEqual((code, p1["repair_number"]), (0, 1))
+        code, d1 = self.cli("ingest-event", payload=wf_event("ev-rep1", run_id=201, commit=SHA_REP1, ref="v3.12.1", completed_at="2026-12-15T20:25:00Z"), now="2026-12-15T20:25:00Z")
+        self.assertEqual((code, d1["observation_deadline_at"], d1["role"]), (0, "2026-12-15T20:55:00Z", "repair"))
+
+        # Superseded deployment cannot alter launch state via observe, record-verification, record-incident, or late events.
+        for cmd, payload in (
+            ("observe", obs_sample("o-old", observed_at="2026-12-15T20:35:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:35:00Z")),
+            ("record-verification", verification("v3.12.0")),
+            ("record-incident", {"impact": "x", "root_cause_or_uncertainty": "x", "recovery_verification": "x", "why_checks_missed": "x", "prevention_title": "x", "prevention_summary": "x"}),
+        ):
+            code, err = self.cli(cmd, payload=payload, now="2026-12-15T20:26:00Z", extra=["--deployment", old_key])
+            self.assertEqual(code, 1)
+            self.assertIn("superseded", err["error"])
+        code, late = self.cli("ingest-event", payload=wf_event("ev-old-late", run_id=200, commit=SHA_CAND, ref="v3.12.0"), now="2026-12-15T20:26:00Z")
+        self.assertEqual((code, late["disposition"]), (0, "stale_superseded"))
+
+        # Repair #1 regresses -> plan repair #2 -> repair #2 fails startup -> immediate rollback required (no window needed).
+        self.cli("observe", payload=obs_sample("o2", observed_at="2026-12-15T20:30:00Z", window_start="2026-12-15T20:25:00Z", window_end="2026-12-15T20:30:00Z", release="annie-mei@3.12.1", errors=2, new_issues=1, attributable=True), now="2026-12-15T20:30:00Z")
+        code, p2 = self.cli("plan-repair", payload={"tag": "v3.12.2", "commit": SHA_REP2, "data_compatibility": {"status": "compatible", "reason": "Still code-only"}}, now="2026-12-15T20:35:00Z")
+        self.assertEqual((code, p2["repair_number"]), (0, 2))
+        code, d2 = self.cli("ingest-event", payload=wf_event("ev-rep2-fail", run_id=202, commit=SHA_REP2, ref="v3.12.2", conclusion="failure", deploy_job="failure", completed_at="2026-12-15T20:40:00Z"), now="2026-12-15T20:40:00Z")
+        self.assertEqual((code, d2["state_status"], d2["recovery"]["decision"]), (0, "rollback_required", "rollback"))
+
+        # 3rd repair cannot be planned.
+        code, p3 = self.cli("plan-repair", payload={"tag": "v3.12.3", "commit": SHA_REP3, "data_compatibility": {"status": "compatible"}}, now="2026-12-15T20:41:00Z")
+        self.assertEqual(code, 1)
+
+        # Execute pinned rollback to v3.11.1, verify recovery, and record postmortem + 1 unassigned backlog follow-up.
+        code, rb = self.cli("ingest-event", payload=wf_event("ev-rb", run_id=203, commit=SHA_KG, ref="v3.11.1", operation="rollback", completed_at="2026-12-15T20:45:00Z"), now="2026-12-15T20:45:00Z")
+        self.assertEqual((code, rb["state_status"]), (0, "verifying_rollback"))
+        code, rb_v = self.cli("record-verification", payload=verification("v3.11.1", "inv-rb"), now="2026-12-15T20:46:00Z")
+        self.assertEqual((code, rb_v["state_status"]), (0, "rolled_back"))
+
+        pm = Path(self.tmp.name) / "postmortem.md"
+        code, inc = self.cli("record-incident", payload={"impact": "/anime failed 40m", "root_cause_or_uncertainty": "Null title field", "recovery_verification": "v3.11.1 restored and smoke-tested", "why_checks_missed": "No null-title fixture", "prevention_title": "Add null-title QA fixture", "prevention_summary": "Test nullable titles"}, now="2026-12-15T20:50:00Z", extra=["--postmortem-out", str(pm)])
         self.assertEqual(code, 0)
+        self.assertTrue(pm.exists())
+        self.assertIsNone(inc["prevention_followup"]["linear_issue_payload"]["assignee"])
+        self.assertEqual(inc["prevention_followup"]["linear_issue_payload"]["status"], "Backlog")
 
-        self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-miss-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.0",
-                "run_id": 210,
-                "commit": SHA_CANDIDATE,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T20:05:00Z",
-            },
-            now="2026-12-15T20:05:00Z",
-        )
+    def test_failed_startup_repair_compat_invalidation_and_failed_rollback_escalation(self) -> None:
+        # 1. Failed startup with bot down decides rollback directly without an observation window.
+        self.cli("init", payload=predeploy(), now="2026-12-15T20:00:00Z")
+        self.cli("ingest-event", payload=wf_event("ev-f1", run_id=300, commit=SHA_CAND, ref="v3.12.0", conclusion="failure", deploy_job="failure"), now="2026-12-15T20:05:00Z")
+        code, down = self.cli("observe", payload={"observation_id": "o-down", "observed_at": "2026-12-15T20:06:00Z", "bot_down": True, "service_active": False, "attributable": True, "attribution_reason": "Candidate failed to stop cleanly"}, now="2026-12-15T20:06:00Z")
+        self.assertEqual((code, down["evaluation"]["recovery"]["decision"], down["state_status"]), (1, "rollback", "rollback_required"))
 
-        # Auth /healthz alone cannot satisfy bot readiness
-        code, ver = self.run_cli(
-            "record-verification",
-            payload={
-                "running_revision": {
-                    "observed_tag": "v3.12.0",
-                    "observed_version": "3.12.0",
-                    "startup_ready": True,
-                    "invocation_id": "inv-miss-1",
-                },
-                "smoke_tests": {
-                    "auth_healthz_only": True,
-                    "commands": [],
-                },
-            },
-            now="2026-12-15T20:06:00Z",
-        )
-        self.assertEqual(code, 2)
-        self.assertEqual(ver["overall_status"], "unverified")
-        self.assertTrue(any("/healthz" in u for u in ver["unknowns"]))
+        # Post-start rollback regression escalates instead of looping rollback again.
+        self.cli("ingest-event", payload=wf_event("ev-rb2", run_id=301, commit=SHA_KG, ref="v3.11.1", operation="rollback", completed_at="2026-12-15T20:10:00Z"), now="2026-12-15T20:10:00Z")
+        code, rb_fail = self.cli("observe", payload=obs_sample("o-rbfail", observed_at="2026-12-15T20:12:00Z", window_start="2026-12-15T20:10:00Z", window_end="2026-12-15T20:12:00Z", release="annie-mei@3.11.1", bot_down=True, service_active=False, attributable=True), now="2026-12-15T20:12:00Z")
+        self.assertEqual((code, rb_fail["evaluation"]["recovery"]["decision"], rb_fail["state_status"]), (1, "escalate_rollback_failed", "escalated"))
 
-        # Zero traffic and zero errors at 30 minutes is unverified, never healthy
-        code, obs = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-silent-30m",
-                "observed_at": "2026-12-15T20:35:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.0",
-                "error_events": 0,
-                "new_issues": 0,
-                "traffic_events": 0,
-                "service_active": True,
-            },
-            now="2026-12-15T20:35:00Z",
-        )
-        self.assertEqual(code, 2)
-        self.assertEqual(obs["evaluation"]["verdict"], "unverified")
-        self.assertEqual(obs["state_status"], "unverified")
-        self.assertTrue(
-            any("silence is unverified" in item for item in obs["evaluation"]["missing_evidence"])
-        )
+        # 2. Repair introducing incompatible migration invalidates initial safe_to_rollback -> escalates when bot goes down.
+        self.start_verified_launch()
+        self.cli("observe", payload=obs_sample("o-r1", observed_at="2026-12-15T20:10:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:10:00Z", errors=2, new_issues=1, attributable=True), now="2026-12-15T20:10:00Z")
+        code, pr = self.cli("plan-repair", payload={"tag": "v3.12.1", "commit": SHA_REP1, "data_compatibility": {"status": "incompatible", "reason": "Repair applied forward-only migration"}}, now="2026-12-15T20:12:00Z")
+        self.assertEqual((code, pr["safe_to_rollback"]), (0, False))
+        self.cli("ingest-event", payload=wf_event("ev-r1m", run_id=401, commit=SHA_REP1, ref="v3.12.1", completed_at="2026-12-15T20:20:00Z"), now="2026-12-15T20:20:00Z")
+        code, esc = self.cli("observe", payload=obs_sample("o-r1down", observed_at="2026-12-15T20:22:00Z", window_start="2026-12-15T20:20:00Z", window_end="2026-12-15T20:22:00Z", release="annie-mei@3.12.1", bot_down=True, service_active=False, attributable=True), now="2026-12-15T20:22:00Z")
+        self.assertEqual((code, esc["evaluation"]["recovery"]["decision"], esc["state_status"]), (1, "escalate_unsafe_rollback", "escalated"))
 
-    def test_failed_release_two_bounded_repairs_then_safe_rollback_and_postmortem(self) -> None:
-        self.run_cli("init", payload=make_predeploy(), now="2026-12-15T20:00:00Z")
-
-        # Initial release v3.12.0 deploys cleanly at 20:05Z
-        self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-rel-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.0",
-                "run_id": 300,
-                "commit": SHA_CANDIDATE,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T20:05:00Z",
-            },
-            now="2026-12-15T20:05:00Z",
-        )
-        self.run_cli(
-            "record-verification",
-            payload={
-                "running_revision": {
-                    "observed_tag": "v3.12.0",
-                    "observed_version": "3.12.0",
-                    "startup_ready": True,
-                    "invocation_id": "inv-300",
-                },
-                "smoke_tests": {
-                    "auth_healthz_only": False,
-                    "commands": [
-                        {"name": "ping", "status": "passed"},
-                        {"name": "anime", "status": "passed"},
-                    ],
-                },
-            },
-            now="2026-12-15T20:06:00Z",
-        )
-
-        # Attributable regression at 20:10Z -> repair #1 authorized
-        code, reg1 = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-reg-1",
-                "observed_at": "2026-12-15T20:10:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.0",
-                "error_events": 4,
-                "new_issues": 1,
-                "critical_errors": 1,
-                "traffic_events": 15,
-                "service_active": True,
-                "attributable": True,
-                "attribution_reason": "New panic in anime command deserialization introduced in v3.12.0",
-            },
-            now="2026-12-15T20:10:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(reg1["evaluation"]["recovery"]["decision"], "repair")
-        self.assertEqual(reg1["evaluation"]["recovery"]["repair_number"], 1)
-        self.assertEqual(reg1["alerts"][0]["owner_action"], "notify_owner_immediately")
-
-        # Repair #1 redeploys at 20:25Z with preserve_recovery=true -> restarts 30m window to 20:55Z
-        code, rep1 = self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-rep-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.1",
-                "run_id": 301,
-                "commit": SHA_REPAIR_1,
-                "is_repair": True,
-                "preserve_recovery": True,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T20:25:00Z",
-            },
-            now="2026-12-15T20:25:00Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertTrue(rep1["restarted_observation"])
-        self.assertEqual(rep1["observation_deadline_at"], "2026-12-15T20:55:00Z")
-        self.assertEqual(rep1["repairs_attempted"], 1)
-
-        # Repair #1 still regresses at 20:30Z -> repair #2 authorized
-        code, reg2 = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-reg-2",
-                "observed_at": "2026-12-15T20:30:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.1",
-                "error_events": 3,
-                "new_issues": 1,
-                "traffic_events": 8,
-                "service_active": True,
-                "attributable": True,
-                "attribution_reason": "Secondary edge case in anime payload",
-            },
-            now="2026-12-15T20:30:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(reg2["evaluation"]["recovery"]["decision"], "repair")
-        self.assertEqual(reg2["evaluation"]["recovery"]["repair_number"], 2)
-
-        # Repair #2 redeploys at 20:45Z -> restarts window to 21:15Z
-        code, rep2 = self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-rep-2",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.2",
-                "run_id": 302,
-                "commit": SHA_REPAIR_2,
-                "is_repair": True,
-                "preserve_recovery": True,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T20:45:00Z",
-            },
-            now="2026-12-15T20:45:00Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(rep2["repairs_attempted"], 2)
-        self.assertEqual(rep2["observation_deadline_at"], "2026-12-15T21:15:00Z")
-
-        # Repair #2 fails at 20:50Z -> repair cap reached -> authorized rollback to v3.11.1
-        code, reg3 = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-reg-3",
-                "observed_at": "2026-12-15T20:50:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.2",
-                "error_events": 5,
-                "new_issues": 1,
-                "traffic_events": 10,
-                "service_active": True,
-                "attributable": True,
-                "attribution_reason": "Regression persists after repair #2",
-            },
-            now="2026-12-15T20:50:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(reg3["evaluation"]["recovery"]["decision"], "rollback")
-        self.assertEqual(
-            reg3["evaluation"]["recovery"]["rollback_dispatch"]["inputs"]["ref"], "v3.11.1"
-        )
-        self.assertEqual(
-            reg3["evaluation"]["recovery"]["rollback_dispatch"]["inputs"]["operation"],
-            "rollback",
-        )
-        self.assertEqual(reg3["state_status"], "rollback_required")
-
-        # Attempted 3rd repair must be refused
-        code, rep3 = self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-rep-3",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.3",
-                "run_id": 303,
-                "commit": SHA_REPAIR_3,
-                "is_repair": True,
-                "preserve_recovery": True,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T20:52:00Z",
-            },
-            now="2026-12-15T20:52:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(rep3["disposition"], "rejected")
-
-        # Safe rollback deploys v3.11.1 and verifies recovery
-        code, rb = self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-rb-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.11.1",
-                "run_id": 304,
-                "commit": SHA_KNOWN_GOOD,
-                "operation": "rollback",
-                "preserve_recovery": True,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T20:58:00Z",
-            },
-            now="2026-12-15T20:58:00Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(rb["state_status"], "verifying_rollback")
-
-        code, rb_ver = self.run_cli(
-            "record-verification",
-            payload={
-                "running_revision": {
-                    "observed_tag": "v3.11.1",
-                    "observed_version": "3.11.1",
-                    "startup_ready": True,
-                    "invocation_id": "inv-rb-304",
-                },
-                "smoke_tests": {
-                    "auth_healthz_only": False,
-                    "commands": [
-                        {"name": "ping", "status": "passed"},
-                        {"name": "anime", "status": "passed"},
-                    ],
-                },
-            },
-            now="2026-12-15T20:59:00Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(rb_ver["state_status"], "rolled_back")
-
-        # Record incident postmortem and single unassigned backlog follow-up
-        postmortem_file = self.root / "postmortem.md"
-        code, inc = self.run_cli(
-            "record-incident",
-            payload={
-                "impact": "/anime failed for 40 minutes before rollback restored v3.11.1.",
-                "root_cause_or_uncertainty": "Unhandled null field in upstream anime response.",
-                "recovery_verification": "v3.11.1 active (inv-rb-304); ping and anime smoke checks passed.",
-                "why_checks_missed": "Fixture suite omitted null-title anime payload.",
-                "prevention_title": "Add null-title anime deserialization fixture to QA journeys",
-                "prevention_summary": "Cover nullable title payloads in tests and QA journeys.",
-            },
-            now="2026-12-15T21:05:00Z",
-            extra=["--postmortem-out", str(postmortem_file)],
-        )
-        self.assertEqual(code, 0)
-        self.assertTrue(postmortem_file.exists())
-        followup = inc["prevention_followup"]["linear_issue_payload"]
-        self.assertEqual(followup["status"], "Backlog")
-        self.assertIsNone(followup["assignee"])
-        self.assertFalse(followup["assigned_to_factory"])
-        self.assertEqual(inc["prevention_followup"]["max_followups_created"], 1)
-        self.assertIn("## Why Checks Missed It", postmortem_file.read_text(encoding="utf-8"))
-
-    def test_bot_down_triggers_immediate_rollback_or_escalates_when_unsafe(self) -> None:
-        # Data-incompatible release -> bot down must escalate, never roll back automatically
-        code, init = self.run_cli(
-            "init",
-            payload=make_predeploy(
-                data_compat_status="incompatible",
-                has_new_migrations=True,
-                data_compat_reason="Irreversible column drop in 20261215_drop_legacy.up.sql",
-            ),
-            now="2026-12-15T20:00:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertFalse(init["safe_to_rollback"])
-
-        self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-unsafe-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.0",
-                "run_id": 400,
-                "commit": SHA_CANDIDATE,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T20:05:00Z",
-            },
-            now="2026-12-15T20:05:00Z",
-        )
-
-        code, obs = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-down-1",
-                "observed_at": "2026-12-15T20:08:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.0",
-                "error_events": 10,
-                "new_issues": 2,
-                "critical_errors": 2,
-                "traffic_events": 10,
-                "bot_down": True,
-                "service_active": False,
-                "attributable": True,
-                "attribution_reason": "Bot crashed after migration",
-            },
-            now="2026-12-15T20:08:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(obs["evaluation"]["recovery"]["decision"], "escalate_unsafe_rollback")
-        self.assertIsNone(obs["evaluation"]["recovery"]["rollback_dispatch"])
-        self.assertEqual(obs["state_status"], "escalated")
-
-        # Data-compatible release -> bot down triggers immediate rollback even before repair #1
-        self.run_cli("init", payload=make_predeploy(), now="2026-12-15T21:00:00Z")
-        self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-safe-down-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.0",
-                "run_id": 401,
-                "commit": SHA_CANDIDATE,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T21:05:00Z",
-            },
-            now="2026-12-15T21:05:00Z",
-        )
-        code, safe_obs = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-safe-down-1",
-                "observed_at": "2026-12-15T21:07:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.0",
-                "error_events": 1,
-                "new_issues": 1,
-                "traffic_events": 2,
-                "bot_down": True,
-                "service_active": False,
-                "attributable": True,
-                "attribution_reason": "Fatal runtime crash loop",
-            },
-            now="2026-12-15T21:07:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(safe_obs["evaluation"]["recovery"]["decision"], "rollback")
-        self.assertEqual(safe_obs["state_status"], "rollback_required")
-
-    def test_running_revision_mismatch_and_sentry_release_step_failure(self) -> None:
-        self.run_cli("init", payload=make_predeploy(), now="2026-12-15T20:00:00Z")
-        code, dep = self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-sentry-fail-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.0",
-                "run_id": 450,
-                "commit": SHA_CANDIDATE,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "sentry_release_step": "failure",
-                "completed_at": "2026-12-15T20:05:00Z",
-            },
-            now="2026-12-15T20:05:00Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(dep["alerts"][0]["code"], "sentry_release_step_failed")
-
-        # Running revision tag mismatch fails verification immediately
-        code, bad_ver = self.run_cli(
-            "record-verification",
-            payload={
-                "running_revision": {
-                    "observed_tag": "v3.11.1",
-                    "observed_version": "3.11.1",
-                    "startup_ready": True,
-                    "invocation_id": "inv-stale",
-                },
-                "smoke_tests": {
-                    "auth_healthz_only": False,
-                    "commands": [
-                        {"name": "ping", "status": "passed"},
-                        {"name": "anime", "status": "passed"},
-                    ],
-                },
-            },
-            now="2026-12-15T20:06:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(bad_ver["overall_status"], "failed")
-        self.assertEqual(bad_ver["state_status"], "regression_detected")
-
-        # Even if verification passes, failed Sentry release step keeps 30m observation unverified
-        code, ok_ver = self.run_cli(
-            "record-verification",
-            payload={
-                "running_revision": {
-                    "observed_tag": "v3.12.0",
-                    "observed_version": "3.12.0",
-                    "startup_ready": True,
-                    "invocation_id": "inv-450",
-                },
-                "smoke_tests": {
-                    "auth_healthz_only": False,
-                    "commands": [
-                        {"name": "ping", "status": "passed"},
-                        {"name": "anime", "status": "passed"},
-                    ],
-                },
-            },
-            now="2026-12-15T20:07:00Z",
-        )
-        self.assertEqual(code, 0)
-        code, obs = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-sentry-step-fail",
-                "observed_at": "2026-12-15T20:35:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.0",
-                "error_events": 0,
-                "new_issues": 0,
-                "traffic_events": 15,
-                "service_active": True,
-            },
-            now="2026-12-15T20:35:00Z",
-        )
-        self.assertEqual(code, 2)
-        self.assertEqual(obs["evaluation"]["verdict"], "unverified")
-        self.assertTrue(
-            any("Sentry release step failed" in m for m in obs["evaluation"]["missing_evidence"])
-        )
-
-    def test_repair_requires_preserve_recovery_and_observation_rejects_backdated_clock(self) -> None:
-        self.run_cli("init", payload=make_predeploy(), now="2026-12-15T20:00:00Z")
-        self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-base-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.0",
-                "run_id": 460,
-                "commit": SHA_CANDIDATE,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T20:05:00Z",
-            },
-            now="2026-12-15T20:05:00Z",
-        )
-
-        # Backdated observation before deployment completed_at must fail closed
-        code, bad_obs = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-early",
-                "observed_at": "2026-12-15T20:04:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.0",
-                "error_events": 0,
-                "new_issues": 0,
-                "traffic_events": 5,
-            },
-            now="2026-12-15T20:04:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("precedes deployment observation start", bad_obs["error"])
-
-        # Repair deploy without preserve_recovery=true is rejected
-        code, bad_rep = self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-bad-rep",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.1",
-                "run_id": 461,
-                "commit": SHA_REPAIR_1,
-                "is_repair": True,
-                "preserve_recovery": False,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T20:15:00Z",
-            },
-            now="2026-12-15T20:15:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("preserve_recovery=true", bad_rep["error"])
-
-    def test_non_attributable_regression_escalates_without_automatic_repair(self) -> None:
-        self.run_cli("init", payload=make_predeploy(), now="2026-12-15T20:00:00Z")
-        self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-nonattr-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.0",
-                "run_id": 500,
-                "commit": SHA_CANDIDATE,
-                "workflow_status": "completed",
-                "conclusion": "success",
-                "deploy_job_conclusion": "success",
-                "completed_at": "2026-12-15T20:05:00Z",
-            },
-            now="2026-12-15T20:05:00Z",
-        )
-
-        code, obs = self.run_cli(
-            "observe",
-            payload={
-                "observation_id": "obs-nonattr-1",
-                "observed_at": "2026-12-15T20:12:00Z",
-                "source": "amp_sentry_mcp",
-                "telemetry_status": "available",
-                "sentry_release": "annie-mei@3.12.0",
-                "error_events": 5,
-                "new_issues": 1,
-                "traffic_events": 20,
-                "service_active": True,
-                "attributable": False,
-                "attribution_reason": "AniList global 503 outage affecting older releases too",
-            },
-            now="2026-12-15T20:12:00Z",
-        )
-        self.assertEqual(code, 1)
-        self.assertEqual(obs["evaluation"]["recovery"]["decision"], "escalate_non_attributable")
-        self.assertEqual(obs["state_status"], "escalated")
-
-    def test_failed_release_workflow_records_critical_alert(self) -> None:
-        self.run_cli("init", payload=make_predeploy(), now="2026-12-15T20:00:00Z")
-        code, res = self.run_cli(
-            "ingest-event",
-            payload={
-                "event_id": "evt-fail-1",
-                "workflow": ".github/workflows/build-release.yml",
-                "event_name": "workflow_dispatch",
-                "requested_ref": "v3.12.0",
-                "run_id": 600,
-                "commit": SHA_CANDIDATE,
-                "workflow_status": "completed",
-                "conclusion": "failure",
-                "deploy_job_conclusion": "failure",
-                "completed_at": "2026-12-15T20:06:00Z",
-            },
-            now="2026-12-15T20:06:00Z",
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(res["state_status"], "deploy_failed")
-        self.assertEqual(res["alerts"][0]["code"], "release_deploy_failed")
+        # 3. Non-attributable regression escalates without automatic repair.
+        self.start_verified_launch()
+        code, na = self.cli("observe", payload=obs_sample("o-na", observed_at="2026-12-15T20:15:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:15:00Z", errors=5, new_issues=1, attributable=False, attribution_reason="AniList outage"), now="2026-12-15T20:15:00Z")
+        self.assertEqual((code, na["evaluation"]["recovery"]["decision"], na["state_status"]), (1, "escalate_non_attributable", "escalated"))
 
 
 if __name__ == "__main__":
