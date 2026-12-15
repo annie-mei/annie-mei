@@ -231,14 +231,15 @@ def decide_recovery(state: dict[str, Any], dep: dict[str, Any], *, bot_down: boo
 
 
 def window_totals(dep: dict[str, Any], start: datetime) -> tuple[datetime, int, int]:
-    # A cumulative query replaces shorter prefixes. Never add overlapping counts.
-    end, errors, traffic = start, 0, 0
-    for window in sorted(reversed(dep["windows"]), key=lambda w: (parse_ts(w["start"]), -parse_ts(w["end"]).timestamp())):
-        if parse_ts(window["start"]) == end:
-            end = parse_ts(window["end"])
-            errors += window["errors"]
-            traffic += window["traffic"]
-    return end, errors, traffic
+    # Keep every reachable boundary. Prefer cumulative queries, then the latest refresh for identical bounds.
+    totals = {start: (0, 0)}
+    for window in sorted(reversed(dep["windows"]), key=lambda w: parse_ts(w["start"])):
+        left, right = parse_ts(window["start"]), parse_ts(window["end"])
+        if left in totals and right not in totals:
+            errors, traffic = totals[left]
+            totals[right] = errors + window["errors"], traffic + window["traffic"]
+    end = max(totals)
+    return end, *totals[end]
 
 
 def cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -304,6 +305,7 @@ def cmd_plan_repair(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         raise MonitorError("Repair requires valid vX.Y.Z tag and 40-char commit SHA")
     fresh_rb = eval_rollback(state["predeploy"].get("known_good"), state["predeploy"].get("rollback_path"), spec.get("data_compatibility"))
     state["planned_deployments"].append({"role": "repair", "tag": tag, "commit": commit, "repair_number": next_num,
+                                         "repairs_deployment": state["active_deployment_key"],
                                          "run_id": None, "rollback_readiness": fresh_rb})
     state["updated_at"] = fmt_ts(now)
     save_state(path, state)
@@ -385,8 +387,8 @@ def cmd_ingest_event(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             planned["run_id"] = run_id
             role, rep_num = planned["role"], planned["repair_number"]
             if role == "repair":
-                if state["status"] != "repair_required":
-                    raise MonitorError("Repair no longer authorized for the active deployment")
+                if planned["repairs_deployment"] != state["active_deployment_key"]:
+                    raise MonitorError("Repair targets a superseded deployment")
                 state["repairs_attempted"] = rep_num
                 state["current_rollback_readiness"] = planned["rollback_readiness"]
         prev_key = state.get("active_deployment_key")

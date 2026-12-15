@@ -198,6 +198,10 @@ class LaunchMonitorTests(unittest.TestCase):
         # Two contiguous 15m samples covering [20:05, 20:20] and [20:20, 20:35] establish full 30m health.
         code, mid = self.cli("observe", payload=obs_sample("o1", observed_at="2026-12-15T20:20:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:20:00Z", traffic=6), now="2026-12-15T20:20:00Z")
         self.assertEqual((code, mid["evaluation"]["verdict"]), (0, "observing_healthy"))
+        # This longer prefix overlaps the tail and must not displace the usable 15-minute prefix.
+        overlap = obs_sample("overlap", observed_at="2026-12-15T20:25:00Z", window_start="2026-12-15T20:05:00Z",
+                             window_end="2026-12-15T20:25:00Z", traffic=8)
+        self.cli("observe", payload=overlap, now=overlap["observed_at"])
         code, end = self.cli("observe", payload=obs_sample("o2", observed_at="2026-12-15T20:35:00Z", window_start="2026-12-15T20:20:00Z", window_end="2026-12-15T20:35:00Z", traffic=6), now="2026-12-15T20:35:00Z")
         self.assertEqual((code, end["evaluation"]["verdict"], end["state_status"]), (0, "healthy", "healthy"))
         self.assertEqual(end["evaluation"]["traffic_comparison"]["observed_events"], 12)
@@ -379,7 +383,13 @@ class LaunchMonitorTests(unittest.TestCase):
         self.cli("observe", payload=obs_sample("o-r1", observed_at="2026-12-15T20:10:00Z", window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:10:00Z", errors=2, new_issues=1, attributable=True), now="2026-12-15T20:10:00Z")
         code, pr = self.cli("plan-repair", payload={"tag": "v3.12.1", "commit": SHA_REP1, "data_compatibility": {"status": "incompatible", "reason": "Repair applied forward-only migration"}}, now="2026-12-15T20:12:00Z")
         self.assertEqual((code, pr["safe_to_rollback"]), (0, False))
-        self.cli("ingest-event", payload=wf_event("ev-r1m", run_id=401, commit=SHA_REP1, ref="v3.12.1", completed_at="2026-12-15T20:20:00Z"), now="2026-12-15T20:20:00Z")
+        outage = obs_sample("during-build", observed_at="2026-12-15T20:15:00Z", window_start="2026-12-15T20:05:00Z",
+                            window_end="2026-12-15T20:15:00Z", bot_down=True, attributable=True)
+        _, down = self.cli("observe", payload=outage, now=outage["observed_at"])
+        self.assertEqual(down["state_status"], "rollback_required")
+        code, repair = self.cli("ingest-event", payload=wf_event("ev-r1m", run_id=401, commit=SHA_REP1, ref="v3.12.1", completed_at="2026-12-15T20:20:00Z"), now="2026-12-15T20:20:00Z")
+        self.assertEqual(code, 0, repair)
+        self.assertEqual(repair["observation_deadline_at"], "2026-12-15T20:50:00Z")
         code, esc = self.cli("observe", payload=obs_sample("o-r1down", observed_at="2026-12-15T20:22:00Z", window_start="2026-12-15T20:20:00Z", window_end="2026-12-15T20:22:00Z", release="annie-mei@3.12.1", bot_down=True, service_active=False, attributable=True), now="2026-12-15T20:22:00Z")
         self.assertEqual((code, esc["evaluation"]["recovery"]["decision"], esc["state_status"]), (1, "escalate_unsafe_rollback", "escalated"))
 
