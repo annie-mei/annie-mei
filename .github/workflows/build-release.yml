@@ -180,9 +180,19 @@ jobs:
       - name: Copy binary to server
         run: scp annie-mei mei.jpg oci-via-cloudflare:/opt/annie-mei/annie-mei.new/
       - name: Restart service
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag_name }}
         run: |
-          ssh oci-via-cloudflare <<'EOF'
-            cd /opt/annie-mei || exit 1
+          ssh oci-via-cloudflare bash -s -- "$RELEASE_TAG" <<'EOF'
+            set -euo pipefail
+
+            release_tag="${1:?missing release tag}"
+            service_name="${DEPLOY_SERVICE_NAME:-annie-mei}"
+            deploy_dir="${DEPLOY_DIR:-/opt/annie-mei}"
+            readiness_timeout="${DEPLOY_READINESS_TIMEOUT_SECS:-60}"
+            poll_interval="${DEPLOY_READINESS_POLL_SECS:-2}"
+
+            cd "$deploy_dir" || exit 1
             chmod +x annie-mei.new/annie-mei
             # Validate new binary before stopping service
             if ! test -x ./annie-mei.new/annie-mei; then
@@ -202,26 +212,147 @@ jobs:
               echo "Missing mei.jpg"
               exit 1
             fi
+
             # Backup current binary and version marker
-            cp annie-mei annie-mei.backup || true
-            cp VERSION VERSION.backup || true
-            # Stop, replace, start
-            sudo systemctl stop annie-mei
-            mv annie-mei.new/annie-mei annie-mei
-            cp annie-mei.new/mei.jpg mei.jpg
-            rm -rf annie-mei.new
-            printf '%s\t%s\n' "${{ needs.build.outputs.tag_name }}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > VERSION
-            sudo systemctl start annie-mei
-            # Verify service started
-            sleep 2
-            sudo systemctl is-active annie-mei || {
-              echo "Service failed to start, rolling back"
-              mv annie-mei.backup annie-mei
-              cp VERSION.backup VERSION || true
-              sudo systemctl start annie-mei
+            has_binary_backup=false
+            has_version_backup=false
+            has_image_backup=false
+            if test -f annie-mei; then
+              cp annie-mei annie-mei.backup
+              has_binary_backup=true
+            else
+              rm -f annie-mei.backup
+            fi
+            if test -f VERSION; then
+              cp VERSION VERSION.backup
+              has_version_backup=true
+            else
+              rm -f VERSION.backup
+            fi
+            if test -f mei.jpg; then
+              cp mei.jpg mei.jpg.backup
+              has_image_backup=true
+            else
+              rm -f mei.jpg.backup
+            fi
+
+            rollback() {
+              local reason=$1
+              echo "Deployment failed (${reason}), rolling back"
+              sudo systemctl stop "$service_name" || true
+              if [[ "$has_binary_backup" == true && -f annie-mei.backup ]]; then
+                mv annie-mei.backup annie-mei
+              fi
+              if [[ "$has_image_backup" == true && -f mei.jpg.backup ]]; then
+                mv mei.jpg.backup mei.jpg
+              fi
+              if [[ "$has_version_backup" == true && -f VERSION.backup ]]; then
+                mv VERSION.backup VERSION
+              else
+                rm -f VERSION
+              fi
+              if [[ "$has_binary_backup" == true ]]; then
+                sudo systemctl start "$service_name"
+              else
+                rm -f annie-mei
+              fi
               exit 1
             }
-            rm -f annie-mei.backup VERSION.backup
+
+            # Stop, replace, start
+            sudo systemctl stop "$service_name"
+            prev_invocation_id=$(sudo systemctl show -p InvocationID --value "$service_name" 2>/dev/null || true)
+            if ! mv annie-mei.new/annie-mei annie-mei; then
+              rollback "failed to install new binary"
+            fi
+            if ! cp annie-mei.new/mei.jpg mei.jpg; then
+              rollback "failed to install mei.jpg"
+            fi
+            rm -rf annie-mei.new
+            printf '%s\t%s\n' "$release_tag" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > VERSION
+            if ! sudo systemctl start "$service_name"; then
+              rollback "systemctl start failed"
+            fi
+
+            # Wait for systemd active state and bot readiness (migrations + Discord Ready)
+            # scoped to this specific invocation before deleting rollback artifacts.
+            deadline=$((SECONDS + readiness_timeout))
+            invocation_id=""
+            migrations_ready=false
+            discord_ready=false
+            last_state="unknown"
+
+            while true; do
+              state=$(sudo systemctl is-active "$service_name" 2>/dev/null || true)
+              state="${state:-unknown}"
+              last_state="$state"
+
+              current_invocation_id=$(sudo systemctl show -p InvocationID --value "$service_name" 2>/dev/null || true)
+              if [[ -n "$current_invocation_id" && "$current_invocation_id" != "$prev_invocation_id" ]]; then
+                if [[ -n "$invocation_id" && "$current_invocation_id" != "$invocation_id" ]]; then
+                  rollback "service restarted with new invocation (${current_invocation_id})"
+                fi
+                invocation_id="$current_invocation_id"
+              fi
+
+              case "$state" in
+                failed|inactive|deactivating)
+                  echo "Service entered terminal state '${state}' during startup"
+                  rollback "service state: ${state}"
+                  ;;
+                activating|reloading)
+                  sub_state=$(sudo systemctl show -p SubState --value "$service_name" 2>/dev/null || true)
+                  if [[ "$sub_state" == "auto-restart" ]]; then
+                    echo "Service entered activating (auto-restart) during startup"
+                    rollback "service entered auto-restart"
+                  fi
+                  echo "Service is ${state}; waiting for active state..."
+                  ;;
+                active)
+                  if [[ -z "$invocation_id" ]]; then
+                    echo "Service is active; waiting for new systemd InvocationID..."
+                  else
+                    logs=$(sudo journalctl -u "$service_name" "_SYSTEMD_INVOCATION_ID=${invocation_id}" --no-pager -o cat 2>/dev/null || true)
+                    if [[ "$migrations_ready" != true ]] && grep -Fq "Database migrations completed" <<< "$logs"; then
+                      migrations_ready=true
+                      echo "Database migrations confirmed for invocation ${invocation_id}"
+                    fi
+                    if [[ "$discord_ready" != true ]] && grep -Fq " is connected!" <<< "$logs"; then
+                      discord_ready=true
+                      echo "Discord Ready confirmed for invocation ${invocation_id}"
+                    fi
+                    if [[ "$migrations_ready" == true && "$discord_ready" == true ]]; then
+                      if [[ "$(sudo systemctl is-active "$service_name" 2>/dev/null || true)" != "active" ]]; then
+                        echo "Service stopped being active after logging readiness"
+                        rollback "service no longer active after readiness logs"
+                      fi
+                      echo "Service ${service_name} is ready (active, migrations complete, Discord connected; invocation ${invocation_id})"
+                      break
+                    fi
+                    echo "Service is active; waiting for bot readiness (migrations=${migrations_ready}, discord_ready=${discord_ready})..."
+                  fi
+                  ;;
+                *)
+                  echo "Service reported unexpected state '${state}'; waiting..."
+                  ;;
+              esac
+
+              if (( SECONDS >= deadline )); then
+                echo "Timed out after ${readiness_timeout}s waiting for readiness (state=${last_state}, invocation=${invocation_id:-missing}, migrations=${migrations_ready}, discord_ready=${discord_ready})"
+                rollback "readiness timeout after ${readiness_timeout}s"
+              fi
+
+              remaining=$((deadline - SECONDS))
+              sleep_for=$poll_interval
+              if (( remaining < sleep_for )); then
+                sleep_for=$remaining
+              fi
+              if (( sleep_for > 0 )); then
+                sleep "$sleep_for"
+              fi
+            done
+
+            rm -f annie-mei.backup VERSION.backup mei.jpg.backup
           EOF
       - name: Verify /healthz over Cloudflare
         run: |
