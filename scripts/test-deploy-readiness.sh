@@ -1,0 +1,474 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+workflow_file="$repo_root/.github/workflows/build-release.yml"
+temp_dir="$(mktemp -d)"
+cleanup() {
+  local status=$? log
+  if (( status != 0 )) && [[ -f "$temp_dir/current" ]]; then
+    for log in "$(cat "$temp_dir/current")"/{stdout,calls}.log; do
+      if [[ -f "$log" ]]; then
+        echo "--- $log ---" >&2
+        cat "$log" >&2
+      fi
+    done
+  fi
+  rm -rf "$temp_dir"
+}
+trap cleanup EXIT
+
+if ! command -v timeout >/dev/null; then
+  if ! command -v gtimeout >/dev/null; then
+    echo 'GNU timeout is required. On macOS, run: brew install coreutils' >&2
+    exit 1
+  fi
+  ln -s "$(command -v gtimeout)" "$temp_dir/timeout"
+  export PATH="$temp_dir:$PATH"
+fi
+
+extracted_script="$temp_dir/restart-service.sh"
+
+# Extract the exact remote bash script from the "Restart service" step and verify
+# the follow-up auth /healthz step is preserved immediately after it.
+python3 - "$workflow_file" "$extracted_script" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+workflow_path = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+text = workflow_path.read_text()
+
+restart_match = re.search(
+    r"- name: Restart service\n.*?ssh oci-via-cloudflare bash -s -- \"\$RELEASE_TAG\" <<'EOF'\n(.*?)\n[ ]*EOF\n",
+    text,
+    re.DOTALL,
+)
+assert restart_match, "Could not find Restart service ssh heredoc in build-release.yml"
+
+healthz_match = re.search(
+    r"- name: Verify /healthz over Cloudflare\n.*?https://\$\{\{ secrets\.AUTH_HEALTHZ_HOSTNAME \}\}/healthz",
+    text[restart_match.end():],
+    re.DOTALL,
+)
+assert healthz_match, "Verify /healthz over Cloudflare step missing after Restart service"
+
+lines = restart_match.group(1).splitlines()
+non_empty = [line for line in lines if line.strip()]
+indent = min(len(line) - len(line.lstrip(" ")) for line in non_empty)
+dedented = "\n".join(line[indent:] if len(line) >= indent else "" for line in lines) + "\n"
+out_path.write_text(dedented)
+PY
+
+bash -n "$extracted_script"
+
+setup_case() {
+  local name=$1
+  local case_dir="$temp_dir/$name"
+  printf '%s\n' "$case_dir" > "$temp_dir/current"
+  mkdir -p "$case_dir/deploy/annie-mei.new" "$case_dir/bin" "$case_dir/state"
+
+  printf '#!/usr/bin/env bash\necho old-binary\n' > "$case_dir/deploy/annie-mei"
+  chmod +x "$case_dir/deploy/annie-mei"
+  printf 'v3.2.0\t2026-01-01T00:00:00Z\n' > "$case_dir/deploy/VERSION"
+  printf 'old-image\n' > "$case_dir/deploy/mei.jpg"
+
+  printf '#!/usr/bin/env bash\necho new-binary\n' > "$case_dir/deploy/annie-mei.new/annie-mei"
+  chmod +x "$case_dir/deploy/annie-mei.new/annie-mei"
+  printf 'new-image\n' > "$case_dir/deploy/annie-mei.new/mei.jpg"
+
+  printf '0\n' > "$case_dir/state/poll_count"
+  printf 'inv-old-000\n' > "$case_dir/state/invocation_id"
+  printf 'active\n' > "$case_dir/state/running"
+
+  cat > "$case_dir/bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+
+  cat > "$case_dir/bin/ldd" <<'EOF'
+#!/usr/bin/env bash
+printf '\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffff00000000)\n'
+EOF
+
+  cat > "$case_dir/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+printf 'sleep %s\n' "$*" >> "$MOCK_CALL_LOG"
+# Advance time slightly when REAL_SLEEP=true, otherwise keep tests fast
+if [[ "${MOCK_REAL_SLEEP:-false}" == true ]]; then
+  /bin/sleep "$1"
+fi
+EOF
+
+  cat > "$case_dir/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'systemctl %s\n' "$*" >> "$MOCK_CALL_LOG"
+cmd=$1
+shift
+
+case "$cmd" in
+  stop)
+    if [[ "${MOCK_STOP_FAIL:-false}" == true && -f annie-mei.backup && ! -d annie-mei.new ]]; then
+      exit 1
+    fi
+    printf 'stopped\n' > "$MOCK_STATE_DIR/running"
+    ;;
+  start)
+    if [[ "${MOCK_START_DELAY:-0}" != 0 && -f annie-mei.backup ]]; then
+      /bin/sleep "$MOCK_START_DELAY"
+    fi
+    printf 'running\n' > "$MOCK_STATE_DIR/running"
+    if [[ -n "${MOCK_NEW_INVOCATION_ID:-}" ]]; then
+      printf '%s\n' "$MOCK_NEW_INVOCATION_ID" > "$MOCK_STATE_DIR/invocation_id"
+    fi
+    ;;
+  is-active)
+    poll=$(cat "$MOCK_STATE_DIR/poll_count")
+    poll=$((poll + 1))
+    printf '%s\n' "$poll" > "$MOCK_STATE_DIR/poll_count"
+    IFS=',' read -r -a states <<< "$MOCK_STATES"
+    idx=$((poll - 1))
+    if (( idx >= ${#states[@]} )); then
+      idx=$((${#states[@]} - 1))
+    fi
+    state="${states[$idx]}"
+    printf '%s\n' "$state"
+    [[ "$state" == "active" ]] && exit 0 || exit 3
+    ;;
+  show)
+    prop=""
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == "-p" ]]; then
+        prop="$2"
+        shift 2
+      else
+        shift
+      fi
+    done
+    poll=$(cat "$MOCK_STATE_DIR/poll_count")
+    if [[ "$prop" == "SubState" ]]; then
+      if [[ -n "${MOCK_SUBSTATES:-}" && "$poll" -gt 0 ]]; then
+        IFS=',' read -r -a subs <<< "$MOCK_SUBSTATES"
+        idx=$((poll - 1))
+        if (( idx >= ${#subs[@]} )); then
+          idx=$((${#subs[@]} - 1))
+        fi
+        printf '%s\n' "${subs[$idx]}"
+      else
+        printf 'start\n'
+      fi
+    elif [[ "$prop" == "InvocationID" ]]; then
+      if [[ -n "${MOCK_INVOCATION_BY_POLL:-}" && "$poll" -gt 0 ]]; then
+        IFS=',' read -r -a invs <<< "$MOCK_INVOCATION_BY_POLL"
+        idx=$((poll - 1))
+        if (( idx >= ${#invs[@]} )); then
+          idx=$((${#invs[@]} - 1))
+        fi
+        printf '%s\n' "${invs[$idx]}"
+      else
+        cat "$MOCK_STATE_DIR/invocation_id"
+      fi
+    else
+      echo "Unexpected systemctl show property: $prop" >&2
+      exit 97
+    fi
+    ;;
+  *)
+    echo "Unexpected systemctl command: $cmd" >&2
+    exit 99
+    ;;
+esac
+EOF
+
+  cat > "$case_dir/bin/journalctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'journalctl %s\n' "$*" >> "$MOCK_CALL_LOG"
+
+requested_inv=""
+for arg in "$@"; do
+  if [[ "$arg" == _SYSTEMD_INVOCATION_ID=* ]]; then
+    requested_inv="${arg#_SYSTEMD_INVOCATION_ID=}"
+  fi
+done
+
+if [[ -z "$requested_inv" ]]; then
+  echo "journalctl must scope queries by _SYSTEMD_INVOCATION_ID" >&2
+  exit 98
+fi
+
+poll=$(cat "$MOCK_STATE_DIR/poll_count")
+log_file="$MOCK_STATE_DIR/journal_${requested_inv}_poll_${poll}.log"
+fallback_file="$MOCK_STATE_DIR/journal_${requested_inv}.log"
+if [[ -f "$log_file" ]]; then
+  cat "$log_file"
+elif [[ -f "$fallback_file" ]]; then
+  cat "$fallback_file"
+fi
+EOF
+
+  chmod +x "$case_dir/bin/"*
+  printf '%s\n' "$case_dir"
+}
+
+run_case() {
+  local case_dir=$1
+  shift
+  set +e
+  (
+    export PATH="$case_dir/bin:$PATH"
+    export DEPLOY_DIR="$case_dir/deploy"
+    export DEPLOY_SERVICE_NAME="annie-mei"
+    export MOCK_STATE_DIR="$case_dir/state"
+    export MOCK_CALL_LOG="$case_dir/calls.log"
+    export "$@"
+    bash "$extracted_script" "v3.3.0"
+  ) > "$case_dir/stdout.log" 2>&1
+  local status=$?
+  set -e
+  printf '%s\n' "$status"
+}
+
+assert_contains() {
+  local file=$1 needle=$2
+  if ! grep -Fq "$needle" "$file"; then
+    echo "Expected '$needle' in $file; got:" >&2
+    cat "$file" >&2
+    exit 1
+  fi
+}
+
+assert_rolled_back() {
+  local case_dir=$1
+  grep -Fq "old-binary" "$case_dir/deploy/annie-mei"
+  grep -Fq "v3.2.0" "$case_dir/deploy/VERSION"
+  grep -Fq "old-image" "$case_dir/deploy/mei.jpg"
+  test ! -e "$case_dir/deploy/annie-mei.backup"
+  test ! -e "$case_dir/deploy/VERSION.backup"
+  test ! -e "$case_dir/deploy/mei.jpg.backup"
+
+  # Rollback must stop the candidate before starting the restored service
+  awk '
+    /systemctl stop annie-mei/ { stops++ }
+    /systemctl start annie-mei/ { starts++; last_start_stops = stops }
+    END {
+      if (stops < 2 || starts < 2 || last_start_stops < 2) {
+        print "Expected rollback stop before restore start; stops=" stops " starts=" starts > "/dev/stderr"
+        exit 1
+      }
+    }
+  ' "$case_dir/calls.log"
+}
+
+# 1. Slow startup: activating -> activating -> active (migrations then Ready) -> succeeds and cleans backups
+c1=$(setup_case "slow-startup-success")
+cat > "$c1/state/journal_inv-old-000.log" <<'EOF'
+Database migrations completed
+Annie Mei is connected!
+EOF
+cat > "$c1/state/journal_inv-new-001_poll_3.log" <<'EOF'
+2026-12-15T17:00:01Z INFO annie_mei: Annie Mei starting version="3.3.0"
+2026-12-15T17:00:02Z INFO annie_mei::utils::database: Database migrations completed
+EOF
+cat > "$c1/state/journal_inv-new-001_poll_4.log" <<'EOF'
+2026-12-15T17:00:01Z INFO annie_mei: Annie Mei starting version="3.3.0"
+2026-12-15T17:00:02Z INFO annie_mei::utils::database: Database migrations completed
+2026-12-15T17:00:05Z INFO annie_mei: Annie Mei is connected!
+EOF
+
+status=$(run_case "$c1" \
+  DEPLOY_READINESS_TIMEOUT_SECS=10 \
+  DEPLOY_READINESS_POLL_SECS=1 \
+  MOCK_STATES="activating,activating,active,active" \
+  MOCK_NEW_INVOCATION_ID="inv-new-001")
+test "$status" -eq 0
+grep -Fq "new-binary" "$c1/deploy/annie-mei"
+grep -Fq "v3.3.0" "$c1/deploy/VERSION"
+grep -Fq "new-image" "$c1/deploy/mei.jpg"
+test ! -e "$c1/deploy/annie-mei.backup"
+test ! -e "$c1/deploy/VERSION.backup"
+test ! -e "$c1/deploy/mei.jpg.backup"
+assert_contains "$c1/stdout.log" "Service is activating; waiting for active state..."
+assert_contains "$c1/stdout.log" "Database migrations confirmed for invocation inv-new-001"
+assert_contains "$c1/stdout.log" "Discord Ready confirmed for invocation inv-new-001"
+assert_contains "$c1/stdout.log" "Service annie-mei is ready"
+
+# 2. Immediate failure: activating -> failed rolls back immediately without sleeping for timeout
+c2=$(setup_case "immediate-failed-rollback")
+status=$(run_case "$c2" \
+  DEPLOY_READINESS_TIMEOUT_SECS=60 \
+  DEPLOY_READINESS_POLL_SECS=2 \
+  MOCK_STATES="activating,failed" \
+  MOCK_NEW_INVOCATION_ID="inv-new-002")
+test "$status" -ne 0
+assert_rolled_back "$c2"
+assert_contains "$c2/stdout.log" "Service entered terminal state 'failed' during startup"
+assert_contains "$c2/stdout.log" "Deployment failed (service state: failed), rolling back"
+test "$(cat "$c2/state/poll_count")" -eq 2
+
+# 3. Active process that completes migrations but never reaches Discord Ready -> stops running candidate and rolls back on timeout
+c3=$(setup_case "active-without-discord-ready-timeout")
+cat > "$c3/state/journal_inv-old-000.log" <<'EOF'
+Database migrations completed
+Annie Mei is connected!
+EOF
+cat > "$c3/state/journal_inv-new-003.log" <<'EOF'
+2026-12-15T17:00:01Z INFO annie_mei: Annie Mei starting version="3.3.0"
+2026-12-15T17:00:02Z INFO annie_mei::utils::database: Database migrations completed
+2026-12-15T17:00:03Z INFO annie_mei: Starting Discord client
+EOF
+status=$(run_case "$c3" \
+  DEPLOY_READINESS_TIMEOUT_SECS=2 \
+  DEPLOY_READINESS_POLL_SECS=1 \
+  MOCK_REAL_SLEEP=true \
+  MOCK_STATES="active" \
+  MOCK_NEW_INVOCATION_ID="inv-new-003")
+test "$status" -ne 0
+assert_rolled_back "$c3"
+assert_contains "$c3/stdout.log" "Timed out after 2s waiting for readiness (state=active, invocation=inv-new-003, migrations=true, discord_ready=false)"
+assert_contains "$c3/stdout.log" "Deployment failed (readiness timeout after 2s), rolling back"
+
+# 4. Active process with stale previous-invocation logs only (new invocation never reported) -> rolls back on timeout
+c4=$(setup_case "stale-invocation-id-rejected")
+cat > "$c4/state/journal_inv-old-000.log" <<'EOF'
+Database migrations completed
+Annie Mei is connected!
+EOF
+status=$(run_case "$c4" \
+  DEPLOY_READINESS_TIMEOUT_SECS=2 \
+  DEPLOY_READINESS_POLL_SECS=1 \
+  MOCK_REAL_SLEEP=true \
+  MOCK_STATES="active" \
+  MOCK_NEW_INVOCATION_ID="inv-old-000")
+test "$status" -ne 0
+assert_rolled_back "$c4"
+assert_contains "$c4/stdout.log" "waiting for new systemd InvocationID"
+assert_contains "$c4/stdout.log" "invocation=missing, migrations=false, discord_ready=false"
+
+# 5. Active process that reaches Discord Ready without migration log -> rolls back on timeout
+c5=$(setup_case "missing-migration-evidence-timeout")
+cat > "$c5/state/journal_inv-new-005.log" <<'EOF'
+2026-12-15T17:00:05Z INFO annie_mei: Annie Mei is connected!
+EOF
+status=$(run_case "$c5" \
+  DEPLOY_READINESS_TIMEOUT_SECS=2 \
+  DEPLOY_READINESS_POLL_SECS=1 \
+  MOCK_REAL_SLEEP=true \
+  MOCK_STATES="active" \
+  MOCK_NEW_INVOCATION_ID="inv-new-005")
+test "$status" -ne 0
+assert_rolled_back "$c5"
+assert_contains "$c5/stdout.log" "migrations=false, discord_ready=true"
+
+# 6. Crash-loop restart: invocation ID changes mid-startup (Restart=always) -> immediate rollback
+c6=$(setup_case "crash-loop-new-invocation-rollback")
+cat > "$c6/state/journal_inv-new-006a.log" <<'EOF'
+2026-12-15T17:00:02Z INFO annie_mei::utils::database: Database migrations completed
+EOF
+status=$(run_case "$c6" \
+  DEPLOY_READINESS_TIMEOUT_SECS=60 \
+  DEPLOY_READINESS_POLL_SECS=1 \
+  MOCK_STATES="active,active" \
+  MOCK_NEW_INVOCATION_ID="inv-new-006a" \
+  MOCK_INVOCATION_BY_POLL="inv-new-006a,inv-new-006b")
+test "$status" -ne 0
+assert_rolled_back "$c6"
+assert_contains "$c6/stdout.log" "service restarted with new invocation (inv-new-006b)"
+
+# 7. Never exits activating before timeout -> stops candidate and rolls back
+c7=$(setup_case "stuck-activating-timeout")
+status=$(run_case "$c7" \
+  DEPLOY_READINESS_TIMEOUT_SECS=2 \
+  DEPLOY_READINESS_POLL_SECS=1 \
+  MOCK_REAL_SLEEP=true \
+  MOCK_STATES="activating" \
+  MOCK_NEW_INVOCATION_ID="inv-new-007")
+test "$status" -ne 0
+assert_rolled_back "$c7"
+assert_contains "$c7/stdout.log" "Timed out after 2s waiting for readiness (state=activating"
+
+# 8. activating with SubState=auto-restart (Restart=always after crash) -> immediate rollback
+c8=$(setup_case "auto-restart-immediate-rollback")
+status=$(run_case "$c8" \
+  DEPLOY_READINESS_TIMEOUT_SECS=60 \
+  DEPLOY_READINESS_POLL_SECS=2 \
+  MOCK_STATES="activating,activating" \
+  MOCK_SUBSTATES="start,auto-restart" \
+  MOCK_NEW_INVOCATION_ID="inv-new-008")
+test "$status" -ne 0
+assert_rolled_back "$c8"
+assert_contains "$c8/stdout.log" "Service entered activating (auto-restart) during startup"
+assert_contains "$c8/stdout.log" "Deployment failed (service entered auto-restart), rolling back"
+test "$(cat "$c8/state/poll_count")" -eq 2
+
+# 9. Rollback removes VERSION when there was no previous VERSION file
+c9=$(setup_case "rollback-without-prior-version")
+rm -f "$c9/deploy/VERSION"
+status=$(run_case "$c9" \
+  DEPLOY_READINESS_TIMEOUT_SECS=10 \
+  DEPLOY_READINESS_POLL_SECS=1 \
+  MOCK_STATES="failed" \
+  MOCK_NEW_INVOCATION_ID="inv-new-009")
+test "$status" -ne 0
+grep -Fq "old-binary" "$c9/deploy/annie-mei"
+test ! -e "$c9/deploy/VERSION"
+test ! -e "$c9/deploy/annie-mei.backup"
+
+# 10. Crash right after logging Ready is caught by the final active re-check
+c10=$(setup_case "crash-after-ready-log-rollback")
+cat > "$c10/state/journal_inv-new-010.log" <<'EOF'
+2026-12-15T17:00:02Z INFO annie_mei::utils::database: Database migrations completed
+2026-12-15T17:00:05Z INFO annie_mei: Annie Mei is connected!
+EOF
+status=$(run_case "$c10" \
+  DEPLOY_READINESS_TIMEOUT_SECS=10 \
+  DEPLOY_READINESS_POLL_SECS=1 \
+  MOCK_STATES="active,failed" \
+  MOCK_NEW_INVOCATION_ID="inv-new-010")
+test "$status" -ne 0
+assert_rolled_back "$c10"
+assert_contains "$c10/stdout.log" "Service stopped being active after logging readiness"
+
+# A replacement process can already be active when the final check runs.
+c11=$(setup_case "restart-after-ready")
+cp "$c10/state/journal_inv-new-010.log" "$c11/state/journal_inv-new-011a.log"
+status=$(run_case "$c11" MOCK_STATES="active,active" \
+  MOCK_INVOCATION_BY_POLL="inv-new-011a,inv-new-011b")
+test "$status" -ne 0
+assert_rolled_back "$c11"
+assert_contains "$c11/stdout.log" "invocation changed after readiness logs"
+
+c12=$(setup_case "blocked-start")
+status=$(run_case "$c12" DEPLOY_READINESS_TIMEOUT_SECS=1 MOCK_START_DELAY=3 MOCK_STATES=failed)
+test "$status" -ne 0
+assert_rolled_back "$c12"
+assert_contains "$c12/stdout.log" "systemctl start failed or timed out"
+test "$(cat "$c12/state/poll_count")" -eq 0
+
+c13=$(setup_case "candidate-stop-failed")
+status=$(run_case "$c13" MOCK_STATES=failed MOCK_STOP_FAIL=true)
+test "$status" -ne 0
+assert_contains "$c13/stdout.log" "could not stop candidate; backups retained"
+assert_contains "$c13/deploy/annie-mei.backup" "old-binary"
+assert_contains "$c13/deploy/annie-mei" "new-binary"
+
+# Staging cleanup can fail after replacement but before systemctl start.
+c14=$(setup_case "staging-cleanup-failed")
+cat > "$c14/bin/rm" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == "-rf annie-mei.new" ]]; then exit 1; fi
+exec /bin/rm "$@"
+EOF
+chmod +x "$c14/bin/rm"
+status=$(run_case "$c14" MOCK_STATES=failed)
+test "$status" -ne 0
+assert_contains "$c14/stdout.log" "unexpected error after stopping service"
+assert_contains "$c14/deploy/annie-mei" "old-binary"
+assert_contains "$c14/deploy/mei.jpg" "old-image"
+assert_contains "$c14/deploy/VERSION" "v3.2.0"
+assert_contains "$c14/state/running" "running"
+
+echo "All deploy readiness workflow tests passed"

@@ -116,7 +116,7 @@ impl EventHandler for Handler {
             "I created the following global slash command: {:#?}",
             guild_commands
         );
-        info!("{} is connected!", ready.user.name);
+        info!(target: "annie_mei_readiness", "{} is connected!", ready.user.name);
     }
 }
 
@@ -220,8 +220,14 @@ async fn main() {
             }),
     ));
 
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,serenity=warn"));
+    // Deployment waits for these two startup events even on quiet hosts.
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,serenity=warn"))
+        .add_directive(
+            "annie_mei_readiness=info"
+                .parse()
+                .expect("valid readiness filter"),
+        );
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .finish();
