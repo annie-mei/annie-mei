@@ -1183,6 +1183,51 @@ mod tests {
             ]
         }
 
+        fn wrong_prefix_strategy() -> impl Strategy<Value = String> {
+            prop_oneof![
+                Just("search".to_string()),
+                Just("setting".to_string()),
+                Just("settings-panel".to_string()),
+                Just("admin".to_string()),
+                "[a-z0-9_-]{1,12}".prop_filter("must not be settings", |p| p != "settings"),
+            ]
+        }
+
+        fn expected_settings_write(
+            scope: SettingScope,
+            key: SettingKey,
+            raw_value: &str,
+            guild_available: bool,
+            can_manage_guild: bool,
+        ) -> Option<Result<SettingsWritePlan, SettingsWriteError>> {
+            let value = key.parse_value(raw_value).ok()?;
+            let scope_supported = match (scope, key) {
+                (SettingScope::Guild, SettingKey::AnalyticsPrivacy) => false,
+                (SettingScope::User, SettingKey::GuildScores) => !matches!(
+                    value,
+                    SettingValue::GuildScores(GuildScoresPreference::Disabled)
+                ),
+                (SettingScope::Guild, SettingKey::GuildScores) => !matches!(
+                    value,
+                    SettingValue::GuildScores(GuildScoresPreference::OptedOut)
+                ),
+                _ => true,
+            };
+
+            if !scope_supported {
+                return None;
+            }
+
+            Some(match scope {
+                SettingScope::User => Ok(SettingsWritePlan::User(value)),
+                SettingScope::Guild if !guild_available => Err(SettingsWriteError::MissingGuild),
+                SettingScope::Guild if !can_manage_guild => {
+                    Err(SettingsWriteError::MissingManageGuild)
+                }
+                SettingScope::Guild => Ok(SettingsWritePlan::Guild(value)),
+            })
+        }
+
         proptest! {
             #![proptest_config(ProptestConfig {
                 cases: 192,
@@ -1219,8 +1264,20 @@ mod tests {
 
             #[test]
             fn arbitrary_component_ids_never_parse_without_settings_prefix(
+                wrong_prefix in wrong_prefix_strategy(),
+                scope in setting_scope_strategy(),
+                key in setting_key_strategy(),
                 custom_id in "[a-z0-9:_-]{0,40}"
             ) {
+                let wrong_overview = format!("{wrong_prefix}:overview");
+                let wrong_category = format!("{wrong_prefix}:category:{}", key.as_str());
+                let wrong_set = format!("{wrong_prefix}:set:{}:{}", scope.as_str(), key.as_str());
+
+                for candidate in [&wrong_overview, &wrong_category, &wrong_set] {
+                    prop_assert!(!is_settings_component(candidate));
+                    prop_assert_eq!(parse_settings_component_id(candidate), None);
+                }
+
                 if parse_settings_component_id(&custom_id).is_some() {
                     prop_assert!(is_settings_component(&custom_id));
                 }
@@ -1242,36 +1299,15 @@ mod tests {
                     can_manage_guild,
                 );
 
-                match result {
-                    Ok(SettingsWritePlan::User(value)) => {
-                        prop_assert_eq!(scope, SettingScope::User);
-                        prop_assert_eq!(value.key(), key);
-                        prop_assert_ne!(
-                            value,
-                            SettingValue::GuildScores(GuildScoresPreference::Disabled)
-                        );
-                    }
-                    Ok(SettingsWritePlan::Guild(value)) => {
-                        prop_assert_eq!(scope, SettingScope::Guild);
-                        prop_assert!(guild_available);
-                        prop_assert!(can_manage_guild);
-                        prop_assert_ne!(key, SettingKey::AnalyticsPrivacy);
-                        prop_assert_eq!(value.key(), key);
-                        prop_assert_ne!(
-                            value,
-                            SettingValue::GuildScores(GuildScoresPreference::OptedOut)
-                        );
-                    }
-                    Err(SettingsWriteError::MissingGuild) => {
-                        prop_assert_eq!(scope, SettingScope::Guild);
-                        prop_assert!(!guild_available);
-                    }
-                    Err(SettingsWriteError::MissingManageGuild) => {
-                        prop_assert_eq!(scope, SettingScope::Guild);
-                        prop_assert!(guild_available);
-                        prop_assert!(!can_manage_guild);
-                    }
-                    Err(SettingsWriteError::InvalidValue(_)) => {}
+                match expected_settings_write(
+                    scope,
+                    key,
+                    &raw_value,
+                    guild_available,
+                    can_manage_guild,
+                ) {
+                    Some(expected) => prop_assert_eq!(result, expected),
+                    None => prop_assert!(matches!(result, Err(SettingsWriteError::InvalidValue(_)))),
                 }
 
                 let select_shown = guild_select_available(key, guild_available, can_manage_guild);
