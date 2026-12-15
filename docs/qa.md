@@ -35,3 +35,15 @@ The failure scenarios intentionally preserve current behavior: upstream errors a
 Add journeys in `tests/qa_journeys.rs`, retaining the explicit ignore reason. Use synthetic payloads and local API fixtures, follow returned controls where possible, and assert database/wire outcomes independently of production helpers. Keep cases serial because production Redis configuration is initialized once per process; do not change environment variables inside tests. New external boundaries need explicit local dependencies before adding journeys for them.
 
 Run `scripts/test-qa.sh` for the runner's failure/cleanup and environment-isolation checks, then `scripts/qa.sh` and `scripts/verify.sh` for workflow and normal regression coverage. CI publishes these results but does not configure branch protection, merge changes, or deploy a bot. A dirty-worktree result identifies the base revision plus local changes, not an immutable release build. Docker must be local and disposable test ports must not be forwarded outside the machine; neither service requires credentials. An uncatchable kill or machine failure can prevent cleanup, so the run ID is also recorded in each container's `dev.annie-mei.qa-run` label.
+
+## Replaying advisory mutation checks
+
+Use the same commit, lockfile and `cargo-mutants` version (27.1.0 in Orb setup). For example, this checks just the two `>` boundaries in kana splitting. Add `--list` after `mutants` to preview the selection. The default copy mode keeps mutations out of your checkout.
+
+```sh
+PROPTEST_RNG_SEED=241 timeout 5m cargo mutants --no-shuffle -j 1 \
+  --file src/utils/fetch_by_arguments.rs --re 'replace > with >= in kana_to_particle_spaced_romaji' \
+  --cargo-arg=--lib --timeout 15 -- utils::fetch_by_arguments::tests
+```
+
+The seed fixes generated inputs for this run only. One worker processes mutations in source order. Keep ordinary property tests randomized. Record the commit, seed, selection and results; a failed baseline, timeout or memory limit leaves coverage incomplete. Count build time toward the five-minute budget per PR and report untested mutations separately from survivors.
