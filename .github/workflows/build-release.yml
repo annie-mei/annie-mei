@@ -6,18 +6,25 @@ on:
         required: true
         default: "main"
       operation:
-        description: "deploy (default) builds and deploys a vX.Y.Z tag; rollback restores a verified previous vX.Y.Z tag"
+        description: "deploy (default) builds and deploys a vX.Y.Z tag; rollback restores a verified previous vX.Y.Z GitHub Release"
         required: false
         default: "deploy"
         type: choice
         options:
           - deploy
           - rollback
-      preserve_recovery:
-        description: "Keep the existing recovery snapshot instead of replacing it (use for bounded repair deploys)"
+      rollback_commit:
+        description: "Rollback only: expected 40-char commit SHA peeled from the known-good vX.Y.Z tag"
         required: false
-        default: false
-        type: boolean
+        default: ""
+      rollback_binary_sha256:
+        description: "Rollback only: expected 64-char SHA256 hex digest of the known-good annie-mei release asset"
+        required: false
+        default: ""
+      rollback_image_sha256:
+        description: "Rollback only: expected 64-char SHA256 hex digest of the known-good mei.jpg release asset"
+        required: false
+        default: ""
   push:
     branches:
       - "main"
@@ -38,8 +45,8 @@ jobs:
       is_release: ${{ steps.release-meta.outputs.is_release }}
       tag_name: ${{ steps.release-meta.outputs.tag_name }}
       operation: ${{ steps.release-meta.outputs.operation }}
-      preserve_recovery: ${{ steps.release-meta.outputs.preserve_recovery }}
-      artifact_source: ${{ steps.release-meta.outputs.artifact_source }}
+      rollback_binary_sha256: ${{ steps.release-meta.outputs.rollback_binary_sha256 }}
+      rollback_image_sha256: ${{ steps.release-meta.outputs.rollback_image_sha256 }}
     env:
       CARGO_TERM_COLOR: always
     steps:
@@ -55,21 +62,22 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_REF: ${{ inputs.ref }}
           INPUT_OPERATION: ${{ inputs.operation }}
-          INPUT_PRESERVE_RECOVERY: ${{ inputs.preserve_recovery }}
+          INPUT_ROLLBACK_COMMIT: ${{ inputs.rollback_commit }}
+          INPUT_ROLLBACK_BINARY_SHA256: ${{ inputs.rollback_binary_sha256 }}
+          INPUT_ROLLBACK_IMAGE_SHA256: ${{ inputs.rollback_image_sha256 }}
         run: |
+          set -euo pipefail
           version="$(awk -F'"' '/^[[:space:]]*version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
           release="annie-mei@${version}"
           requested_ref="${INPUT_REF}"
           operation="${INPUT_OPERATION:-deploy}"
-          preserve_recovery="false"
-          if [[ "${INPUT_PRESERVE_RECOVERY}" == "true" ]]; then
-            preserve_recovery="true"
-          fi
+          rollback_commit="${INPUT_ROLLBACK_COMMIT:-}"
+          rollback_binary_sha256="${INPUT_ROLLBACK_BINARY_SHA256:-}"
+          rollback_image_sha256="${INPUT_ROLLBACK_IMAGE_SHA256:-}"
           tag_name=""
 
           if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
             operation="deploy"
-            preserve_recovery="false"
             requested_ref=""
           fi
 
@@ -93,15 +101,28 @@ jobs:
             fi
           fi
 
-          if [[ "$operation" == "rollback" && "$is_release" != "true" ]]; then
-            echo "::error::Rollback requires an explicit vX.Y.Z tag ref"
-            exit 1
-          fi
-
-          artifact_source="build"
           if [[ "$operation" == "rollback" ]]; then
-            artifact_source="github-release"
-            preserve_recovery="true"
+            if [[ "$is_release" != "true" ]]; then
+              echo "::error::Rollback requires an explicit vX.Y.Z tag ref"
+              exit 1
+            fi
+            if [[ ! "$rollback_commit" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Rollback requires a 40-character lowercase rollback_commit SHA"
+              exit 1
+            fi
+            if ! tag_commit="$(git rev-parse --verify "refs/tags/${tag_name}^{commit}" 2>/dev/null)"; then
+              echo "::error::Rollback tag refs/tags/${tag_name} could not be resolved"
+              exit 1
+            fi
+            head_commit="$(git rev-parse --verify HEAD)"
+            if [[ "$tag_commit" != "$rollback_commit" || "$head_commit" != "$rollback_commit" ]]; then
+              echo "::error::Rollback tag ${tag_name} (${tag_commit}) / checkout (${head_commit}) does not match expected ${rollback_commit}"
+              exit 1
+            fi
+            if [[ ! "$rollback_binary_sha256" =~ ^[0-9a-f]{64}$ || ! "$rollback_image_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Rollback requires 64-character lowercase SHA256 digests for annie-mei and mei.jpg"
+              exit 1
+            fi
           fi
 
           echo "version=${version}" >> "$GITHUB_OUTPUT"
@@ -109,8 +130,8 @@ jobs:
           echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
           echo "is_release=${is_release}" >> "$GITHUB_OUTPUT"
           echo "operation=${operation}" >> "$GITHUB_OUTPUT"
-          echo "preserve_recovery=${preserve_recovery}" >> "$GITHUB_OUTPUT"
-          echo "artifact_source=${artifact_source}" >> "$GITHUB_OUTPUT"
+          echo "rollback_binary_sha256=${rollback_binary_sha256}" >> "$GITHUB_OUTPUT"
+          echo "rollback_image_sha256=${rollback_image_sha256}" >> "$GITHUB_OUTPUT"
       - name: Install Rust
         if: steps.release-meta.outputs.operation != 'rollback'
         run: |
@@ -212,19 +233,25 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: annie-mei-arm64
-      - name: Download rollback release assets
+      - name: Download and verify rollback release assets
         if: needs.build.outputs.operation == 'rollback'
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.tag_name }}
+          ROLLBACK_BINARY_SHA256: ${{ needs.build.outputs.rollback_binary_sha256 }}
+          ROLLBACK_IMAGE_SHA256: ${{ needs.build.outputs.rollback_image_sha256 }}
         run: |
+          set -euo pipefail
+          rm -f ./annie-mei ./mei.jpg
           gh release download "$RELEASE_TAG" \
-            --repo "${{ github.repository }}" \
+            --repo "$GITHUB_REPOSITORY" \
             --pattern "annie-mei" \
             --pattern "mei.jpg" \
             --dir .
+          printf '%s  annie-mei\n%s  mei.jpg\n' \
+            "$ROLLBACK_BINARY_SHA256" "$ROLLBACK_IMAGE_SHA256" | sha256sum --check --strict
           chmod +x ./annie-mei
-          test -f ./mei.jpg
       - name: Install cloudflared
         run: |
           curl -fsSL -o cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
@@ -253,18 +280,13 @@ jobs:
       - name: Restart service
         env:
           RELEASE_TAG: ${{ needs.build.outputs.tag_name }}
-          DEPLOY_OPERATION: ${{ needs.build.outputs.operation }}
-          DEPLOY_PRESERVE_RECOVERY: ${{ needs.build.outputs.preserve_recovery }}
         run: |
-          ssh oci-via-cloudflare bash -s -- "$RELEASE_TAG" "$DEPLOY_OPERATION" "$DEPLOY_PRESERVE_RECOVERY" <<'EOF'
+          ssh oci-via-cloudflare bash -s -- "$RELEASE_TAG" <<'EOF'
             set -euo pipefail
 
             release_tag="${1:?missing release tag}"
-            deploy_operation="${2:-deploy}"
-            preserve_recovery="${3:-false}"
             service_name="${DEPLOY_SERVICE_NAME:-annie-mei}"
             deploy_dir="${DEPLOY_DIR:-/opt/annie-mei}"
-            recovery_dir="${DEPLOY_RECOVERY_DIR:-${deploy_dir}/recovery/last-known-good}"
             readiness_timeout="${DEPLOY_READINESS_TIMEOUT_SECS:-60}"
             poll_interval="${DEPLOY_READINESS_POLL_SECS:-2}"
 
@@ -289,7 +311,7 @@ jobs:
               exit 1
             fi
 
-            # Backup current binary and version marker for ANNIE-161 startup rollback
+            # Backup current binary and version marker
             has_binary_backup=false
             has_version_backup=false
             has_image_backup=false
@@ -355,7 +377,7 @@ jobs:
             fi
 
             # Wait for systemd active state and bot readiness (migrations + Discord Ready)
-            # scoped to this specific invocation before promoting backups to durable recovery.
+            # scoped to this specific invocation before deleting rollback artifacts.
             invocation_id=""
             migrations_ready=false
             discord_ready=false
@@ -438,56 +460,7 @@ jobs:
             done
 
             trap - ERR
-            # Retain a durable known-good recovery snapshot after startup succeeds so
-            # post-startup regressions can recover across observation and repair windows.
-            # Bounded repair deploys and rollbacks pass preserve_recovery=true so they do
-            # not overwrite the pre-incident known-good snapshot.
-            if [[ "$deploy_operation" == "deploy" && "$preserve_recovery" != "true" && "$has_binary_backup" == true ]]; then
-              recovery_parent="$(dirname "$recovery_dir")"
-              mkdir -p "$recovery_parent"
-              staging_recovery="${recovery_dir}.staging.$$"
-              rm -rf "$staging_recovery"
-              mkdir -p "$staging_recovery"
-              cp annie-mei.backup "$staging_recovery/annie-mei"
-              chmod +x "$staging_recovery/annie-mei"
-              if [[ "$has_image_backup" == true ]]; then
-                cp mei.jpg.backup "$staging_recovery/mei.jpg"
-              fi
-              if [[ "$has_version_backup" == true ]]; then
-                cp VERSION.backup "$staging_recovery/VERSION"
-              fi
-              if command -v sha256sum >/dev/null 2>&1; then
-                checksum_files=(annie-mei)
-                if [[ -f "$staging_recovery/mei.jpg" ]]; then
-                  checksum_files+=(mei.jpg)
-                fi
-                if [[ -f "$staging_recovery/VERSION" ]]; then
-                  checksum_files+=(VERSION)
-                fi
-                (cd "$staging_recovery" && sha256sum "${checksum_files[@]}" > SHA256SUMS)
-              fi
-              printf 'retained_at=%s\nreplaced_by=%s\noperation=%s\n' \
-                "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$release_tag" "$deploy_operation" > "$staging_recovery/METADATA"
-              previous_recovery="${recovery_dir}.previous.$$"
-              rm -rf "$previous_recovery"
-              if [[ -e "$recovery_dir" ]]; then
-                mv "$recovery_dir" "$previous_recovery"
-              fi
-              if mv "$staging_recovery" "$recovery_dir"; then
-                rm -rf "$previous_recovery"
-              else
-                if [[ -e "$previous_recovery" && ! -e "$recovery_dir" ]]; then
-                  mv "$previous_recovery" "$recovery_dir" || true
-                fi
-                rm -rf "$staging_recovery"
-                echo "Warning: failed to update durable recovery snapshot; keeping previous snapshot" >&2
-              fi
-              echo "Retained durable recovery snapshot in ${recovery_dir}"
-            elif [[ "$preserve_recovery" == "true" ]]; then
-              echo "Preserved existing durable recovery snapshot in ${recovery_dir} (operation=${deploy_operation})"
-            fi
             rm -f annie-mei.backup VERSION.backup mei.jpg.backup
-            echo "Running revision marker: $(cat VERSION)"
           EOF
       - name: Verify /healthz over Cloudflare
         run: |

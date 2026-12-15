@@ -30,40 +30,42 @@ fi
 
 extracted_script="$temp_dir/restart-service.sh"
 metadata_script="$temp_dir/release-meta.sh"
+rollback_download_script="$temp_dir/rollback-download.sh"
 
-# Extract the exact remote bash script from the "Restart service" step, the
-# "Determine release metadata" step, and verify rollback download + /healthz steps.
-python3 - "$workflow_file" "$extracted_script" "$metadata_script" <<'PY'
+# Extract the exact workflow bash scripts ("Determine release metadata",
+# "Download and verify rollback release assets", and "Restart service") and
+# verify the follow-up auth /healthz step is preserved immediately after restart.
+python3 - "$workflow_file" "$extracted_script" "$metadata_script" "$rollback_download_script" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 workflow_path = Path(sys.argv[1])
-out_path = Path(sys.argv[2])
-meta_out_path = Path(sys.argv[3])
+out_path, meta_path, dl_path = map(Path, sys.argv[2:5])
 text = workflow_path.read_text()
 
-meta_match = re.search(
+def extract(pattern: str, label: str) -> str:
+    match = re.search(pattern, text, re.DOTALL)
+    assert match, f"Could not find {label} in build-release.yml"
+    lines = match.group(1).splitlines()
+    non_empty = [line for line in lines if line.strip()]
+    indent = min(len(line) - len(line.lstrip(" ")) for line in non_empty)
+    return "\n".join(line[indent:] if len(line) >= indent else "" for line in lines) + "\n"
+
+meta_path.write_text(extract(
     r"- name: Determine release metadata\n.*?run: \|\n(.*?)\n[ ]*- name: Install Rust\n",
-    text,
-    re.DOTALL,
-)
-assert meta_match, "Could not find Determine release metadata step in build-release.yml"
-
-rollback_download_match = re.search(
-    r"- name: Download rollback release assets\n.*?if: needs\.build\.outputs\.operation == 'rollback'.*?gh release download \"\$RELEASE_TAG\"",
-    text,
-    re.DOTALL,
-)
-assert rollback_download_match, "Download rollback release assets step missing in build-release.yml"
-
+    "Determine release metadata step",
+))
+dl_path.write_text(extract(
+    r"- name: Download and verify rollback release assets\n.*?run: \|\n(.*?)\n[ ]*- name: Install cloudflared\n",
+    "Download and verify rollback release assets step",
+))
 restart_match = re.search(
-    r"- name: Restart service\n.*?ssh oci-via-cloudflare bash -s -- \"\$RELEASE_TAG\" \"\$DEPLOY_OPERATION\" \"\$DEPLOY_PRESERVE_RECOVERY\" <<'EOF'\n(.*?)\n[ ]*EOF\n",
+    r"- name: Restart service\n.*?ssh oci-via-cloudflare bash -s -- \"\$RELEASE_TAG\" <<'EOF'\n(.*?)\n[ ]*EOF\n",
     text,
     re.DOTALL,
 )
 assert restart_match, "Could not find Restart service ssh heredoc in build-release.yml"
-
 healthz_match = re.search(
     r"- name: Verify /healthz over Cloudflare\n.*?https://\$\{\{ secrets\.AUTH_HEALTHZ_HOSTNAME \}\}/healthz",
     text[restart_match.end():],
@@ -71,18 +73,15 @@ healthz_match = re.search(
 )
 assert healthz_match, "Verify /healthz over Cloudflare step missing after Restart service"
 
-def dedent_block(block: str) -> str:
-    lines = block.splitlines()
-    non_empty = [line for line in lines if line.strip()]
-    indent = min(len(line) - len(line.lstrip(" ")) for line in non_empty)
-    return "\n".join(line[indent:] if len(line) >= indent else "" for line in lines) + "\n"
-
-out_path.write_text(dedent_block(restart_match.group(1)))
-meta_out_path.write_text(dedent_block(meta_match.group(1)))
+lines = restart_match.group(1).splitlines()
+non_empty = [line for line in lines if line.strip()]
+indent = min(len(line) - len(line.lstrip(" ")) for line in non_empty)
+out_path.write_text("\n".join(line[indent:] if len(line) >= indent else "" for line in lines) + "\n")
 PY
 
 bash -n "$extracted_script"
 bash -n "$metadata_script"
+bash -n "$rollback_download_script"
 
 setup_case() {
   local name=$1
@@ -245,7 +244,7 @@ run_case() {
     export MOCK_STATE_DIR="$case_dir/state"
     export MOCK_CALL_LOG="$case_dir/calls.log"
     export "$@"
-    bash "$extracted_script" "${MOCK_RELEASE_TAG:-v3.3.0}" "${MOCK_DEPLOY_OPERATION:-deploy}" "${MOCK_PRESERVE_RECOVERY:-false}"
+    bash "$extracted_script" "v3.3.0"
   ) > "$case_dir/stdout.log" 2>&1
   local status=$?
   set -e
@@ -315,13 +314,6 @@ assert_contains "$c1/stdout.log" "Service is activating; waiting for active stat
 assert_contains "$c1/stdout.log" "Database migrations confirmed for invocation inv-new-001"
 assert_contains "$c1/stdout.log" "Discord Ready confirmed for invocation inv-new-001"
 assert_contains "$c1/stdout.log" "Service annie-mei is ready"
-assert_contains "$c1/stdout.log" "Retained durable recovery snapshot"
-assert_contains "$c1/stdout.log" "Running revision marker: v3.3.0"
-grep -Fq "old-binary" "$c1/deploy/recovery/last-known-good/annie-mei"
-grep -Fq "v3.2.0" "$c1/deploy/recovery/last-known-good/VERSION"
-grep -Fq "old-image" "$c1/deploy/recovery/last-known-good/mei.jpg"
-(cd "$c1/deploy/recovery/last-known-good" && sha256sum --check --strict SHA256SUMS >/dev/null)
-assert_contains "$c1/deploy/recovery/last-known-good/METADATA" "replaced_by=v3.3.0"
 
 # 2. Immediate failure: activating -> failed rolls back immediately without sleeping for timeout
 c2=$(setup_case "immediate-failed-rollback")
@@ -498,64 +490,20 @@ assert_contains "$c14/deploy/mei.jpg" "old-image"
 assert_contains "$c14/deploy/VERSION" "v3.2.0"
 assert_contains "$c14/state/running" "running"
 
-# 15. Bounded repair deploy with preserve_recovery=true retains the original pre-incident known-good snapshot
-c15=$(setup_case "repair-preserves-recovery-snapshot")
-mkdir -p "$c15/deploy/recovery/last-known-good"
-printf '#!/usr/bin/env bash\necho known-good-v3.1.0\n' > "$c15/deploy/recovery/last-known-good/annie-mei"
-chmod +x "$c15/deploy/recovery/last-known-good/annie-mei"
-printf 'v3.1.0\t2025-12-01T00:00:00Z\n' > "$c15/deploy/recovery/last-known-good/VERSION"
-printf 'known-good-image\n' > "$c15/deploy/recovery/last-known-good/mei.jpg"
-cat > "$c15/state/journal_inv-repair-001.log" <<'EOF'
-2026-12-15T17:10:02Z INFO annie_mei::utils::database: Database migrations completed
-2026-12-15T17:10:05Z INFO annie_mei: Annie Mei is connected!
-EOF
-status=$(run_case "$c15" \
-  MOCK_RELEASE_TAG="v3.3.1" \
-  MOCK_DEPLOY_OPERATION="deploy" \
-  MOCK_PRESERVE_RECOVERY="true" \
-  DEPLOY_READINESS_TIMEOUT_SECS=10 \
-  DEPLOY_READINESS_POLL_SECS=1 \
-  MOCK_STATES="active" \
-  MOCK_NEW_INVOCATION_ID="inv-repair-001")
-test "$status" -eq 0
-grep -Fq "new-binary" "$c15/deploy/annie-mei"
-grep -Fq "v3.3.1" "$c15/deploy/VERSION"
-grep -Fq "known-good-v3.1.0" "$c15/deploy/recovery/last-known-good/annie-mei"
-grep -Fq "v3.1.0" "$c15/deploy/recovery/last-known-good/VERSION"
-assert_contains "$c15/stdout.log" "Preserved existing durable recovery snapshot"
-
-# 16. Rollback deploy restores known-good release assets and keeps recovery snapshot intact
-c16=$(setup_case "rollback-deploy-restores-known-good")
-mkdir -p "$c16/deploy/recovery/last-known-good"
-printf '#!/usr/bin/env bash\necho known-good-v3.2.0\n' > "$c16/deploy/recovery/last-known-good/annie-mei"
-printf 'v3.2.0\t2026-01-01T00:00:00Z\n' > "$c16/deploy/recovery/last-known-good/VERSION"
-printf '#!/usr/bin/env bash\necho broken-v3.3.0\n' > "$c16/deploy/annie-mei"
-printf 'v3.3.0\t2026-12-15T17:00:00Z\n' > "$c16/deploy/VERSION"
-printf '#!/usr/bin/env bash\necho known-good-v3.2.0\n' > "$c16/deploy/annie-mei.new/annie-mei"
-chmod +x "$c16/deploy/annie-mei.new/annie-mei"
-cat > "$c16/state/journal_inv-rollback-001.log" <<'EOF'
-2026-12-15T17:20:02Z INFO annie_mei::utils::database: Database migrations completed
-2026-12-15T17:20:05Z INFO annie_mei: Annie Mei is connected!
-EOF
-status=$(run_case "$c16" \
-  MOCK_RELEASE_TAG="v3.2.0" \
-  MOCK_DEPLOY_OPERATION="rollback" \
-  MOCK_PRESERVE_RECOVERY="true" \
-  DEPLOY_READINESS_TIMEOUT_SECS=10 \
-  DEPLOY_READINESS_POLL_SECS=1 \
-  MOCK_STATES="active" \
-  MOCK_NEW_INVOCATION_ID="inv-rollback-001")
-test "$status" -eq 0
-grep -Fq "known-good-v3.2.0" "$c16/deploy/annie-mei"
-grep -Fq "v3.2.0" "$c16/deploy/VERSION"
-grep -Fq "known-good-v3.2.0" "$c16/deploy/recovery/last-known-good/annie-mei"
-assert_contains "$c16/stdout.log" "Preserved existing durable recovery snapshot"
-assert_contains "$c16/stdout.log" "Running revision marker: v3.2.0"
-
-# 17. Workflow metadata step: push to main is cache build; rollback requires vX.Y.Z tag; repair preserves recovery
+# 15. Pinned rollback metadata verification: tag commit + SHA256 inputs required and checked
 meta_dir="$temp_dir/meta"
 mkdir -p "$meta_dir"
+git -C "$meta_dir" init --quiet
+git -C "$meta_dir" config user.email test@example.com
+git -C "$meta_dir" config user.name Test
+git -C "$meta_dir" config commit.gpgSign false
 printf '[package]\nname = "annie-mei"\nversion = "3.11.1"\n' > "$meta_dir/Cargo.toml"
+git -C "$meta_dir" add Cargo.toml
+git -C "$meta_dir" commit --quiet -m "release v3.11.1"
+kg_sha="$(git -C "$meta_dir" rev-parse HEAD)"
+git -C "$meta_dir" tag v3.11.1 "$kg_sha"
+bin_hash="1111111111111111111111111111111111111111111111111111111111111111"
+img_hash="2222222222222222222222222222222222222222222222222222222222222222"
 
 run_meta() {
   local out_file="$meta_dir/out"
@@ -572,28 +520,67 @@ run_meta() {
   printf '%s\n' "$status"
 }
 
-status=$(run_meta EVENT_NAME="push" INPUT_REF="main" INPUT_OPERATION="" INPUT_PRESERVE_RECOVERY="")
+status=$(run_meta EVENT_NAME="push" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback")
 test "$status" -eq 0
 assert_contains "$meta_dir/out" "is_release=false"
 assert_contains "$meta_dir/out" "operation=deploy"
-assert_contains "$meta_dir/out" "preserve_recovery=false"
 
-status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="deploy" INPUT_PRESERVE_RECOVERY="true")
-test "$status" -eq 0
-assert_contains "$meta_dir/out" "is_release=true"
-assert_contains "$meta_dir/out" "tag_name=v3.11.1"
-assert_contains "$meta_dir/out" "operation=deploy"
-assert_contains "$meta_dir/out" "preserve_recovery=true"
-
-status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback" INPUT_PRESERVE_RECOVERY="false")
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback" \
+  INPUT_ROLLBACK_COMMIT="$kg_sha" INPUT_ROLLBACK_BINARY_SHA256="$bin_hash" INPUT_ROLLBACK_IMAGE_SHA256="$img_hash")
 test "$status" -eq 0
 assert_contains "$meta_dir/out" "is_release=true"
 assert_contains "$meta_dir/out" "operation=rollback"
-assert_contains "$meta_dir/out" "preserve_recovery=true"
-assert_contains "$meta_dir/out" "artifact_source=github-release"
+assert_contains "$meta_dir/out" "rollback_binary_sha256=$bin_hash"
 
-status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="main" INPUT_OPERATION="rollback" INPUT_PRESERVE_RECOVERY="false")
+# Mismatched rollback commit SHA fails before staging
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback" \
+  INPUT_ROLLBACK_COMMIT="0000000000000000000000000000000000000000" \
+  INPUT_ROLLBACK_BINARY_SHA256="$bin_hash" INPUT_ROLLBACK_IMAGE_SHA256="$img_hash")
 test "$status" -ne 0
-assert_contains "$meta_dir/stdout.log" "Rollback requires an explicit vX.Y.Z tag ref"
+assert_contains "$meta_dir/stdout.log" "does not match expected"
+
+# Missing/invalid SHA256 digest fails before staging
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback" \
+  INPUT_ROLLBACK_COMMIT="$kg_sha" INPUT_ROLLBACK_BINARY_SHA256="not-a-sha" INPUT_ROLLBACK_IMAGE_SHA256="$img_hash")
+test "$status" -ne 0
+assert_contains "$meta_dir/stdout.log" "64-character lowercase SHA256 digests"
+
+# 16. Rollback asset download verifies SHA256 digests for both annie-mei and mei.jpg and rejects tampering
+dl_dir="$temp_dir/rollback-dl"
+mkdir -p "$dl_dir/bin" "$dl_dir/assets" "$dl_dir/work"
+printf 'known-good-binary\n' > "$dl_dir/assets/annie-mei"
+printf 'known-good-image\n' > "$dl_dir/assets/mei.jpg"
+good_bin_sha="$(sha256sum "$dl_dir/assets/annie-mei" | awk '{print $1}')"
+good_img_sha="$(sha256sum "$dl_dir/assets/mei.jpg" | awk '{print $1}')"
+
+cat > "$dl_dir/bin/gh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "$dl_dir/assets/annie-mei" ./annie-mei
+cp "$dl_dir/assets/mei.jpg" ./mei.jpg
+EOF
+chmod +x "$dl_dir/bin/gh"
+
+(
+  cd "$dl_dir/work"
+  PATH="$dl_dir/bin:$PATH" GITHUB_REPOSITORY="annie-mei/annie-mei" RELEASE_TAG="v3.11.1" \
+    ROLLBACK_BINARY_SHA256="$good_bin_sha" ROLLBACK_IMAGE_SHA256="$good_img_sha" \
+    bash "$rollback_download_script"
+) > "$dl_dir/ok.log" 2>&1
+test -x "$dl_dir/work/annie-mei"
+
+# Tampered asset digest must fail closed
+printf 'tampered-binary\n' > "$dl_dir/assets/annie-mei"
+set +e
+(
+  cd "$dl_dir/work"
+  PATH="$dl_dir/bin:$PATH" GITHUB_REPOSITORY="annie-mei/annie-mei" RELEASE_TAG="v3.11.1" \
+    ROLLBACK_BINARY_SHA256="$good_bin_sha" ROLLBACK_IMAGE_SHA256="$good_img_sha" \
+    bash "$rollback_download_script"
+) > "$dl_dir/bad.log" 2>&1
+status=$?
+set -e
+test "$status" -ne 0
+assert_contains "$dl_dir/bad.log" "FAILED"
 
 echo "All deploy readiness workflow tests passed"
