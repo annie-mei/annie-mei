@@ -232,6 +232,20 @@ mod tests {
     }
 
     #[test]
+    fn spaced_romaji_preserves_leading_no_particle() {
+        // Leading の is not preceded by another character, so it stays attached.
+        assert_eq!(kana_to_particle_spaced_romaji("のあ"), "noa");
+        assert_eq!(kana_to_particle_spaced_romaji("ノア"), "noa");
+    }
+
+    #[test]
+    fn spaced_romaji_splits_consecutive_medial_no_particles() {
+        // Adjacent medial の particles split individually without dropping segments.
+        assert_eq!(kana_to_particle_spaced_romaji("あののか"), "a no no ka");
+        assert_eq!(kana_to_particle_spaced_romaji("アノノカ"), "a no no ka");
+    }
+
+    #[test]
     fn spaced_romaji_preserves_trailing_particle() {
         let result = kana_to_particle_spaced_romaji("たなかの");
         assert_eq!(result, "tanakano");
@@ -284,5 +298,67 @@ mod tests {
     fn has_media_results_none_for_graphql_errors() {
         let json = r#"{"data":null,"errors":[{"message":"query error"}]}"#;
         assert_eq!(has_media_results(json), None);
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[tracing::instrument(skip(input))]
+        fn reference_kana_spaced_romaji(input: &str) -> String {
+            let chars: Vec<char> = input.chars().collect();
+            let mut segments: Vec<String> = Vec::default();
+            let mut current = String::default();
+
+            for (index, &ch) in chars.iter().enumerate() {
+                let is_medial_particle =
+                    matches!(ch, 'の' | 'ノ') && index > 0 && index + 1 < chars.len();
+                if is_medial_particle {
+                    if !current.is_empty() {
+                        segments.push(std::mem::take(&mut current));
+                    }
+                    segments.push(ch.to_string());
+                } else {
+                    current.push(ch);
+                }
+            }
+            if !current.is_empty() {
+                segments.push(current);
+            }
+
+            segments
+                .into_iter()
+                .map(|segment| segment.to_romaji())
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        #[tracing::instrument]
+        fn kana_title_strategy() -> impl Strategy<Value = String> {
+            const ALPHABET: &[char] = &[
+                'あ', 'い', 'う', 'え', 'お', 'か', 'き', 'く', 'け', 'こ', 'さ', 'し', 'す', 'た',
+                'な', 'は', 'ま', 'や', 'ら', 'わ', 'の', 'ノ', 'ア', 'イ', 'ウ', 'カ', 'キ', 'メ',
+                'ツ', 'ヤ', 'バ',
+            ];
+            proptest::collection::vec(proptest::sample::select(ALPHABET), 0..24)
+                .prop_map(|chars| chars.into_iter().collect())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 192,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn kana_particle_splitting_matches_char_boundary_specification(
+                input in kana_title_strategy()
+            ) {
+                let actual = kana_to_particle_spaced_romaji(&input);
+                let expected = reference_kana_spaced_romaji(&input);
+                prop_assert_eq!(actual, expected);
+            }
+        }
     }
 }

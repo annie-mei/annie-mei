@@ -49,6 +49,41 @@ for command in "${rust_commands[@]}"; do
   fi
 done
 
+# Install pinned cargo-mutants binary for advisory mutation testing (Linux x86_64).
+cargo_mutants_version="27.1.0"
+cargo_mutants_sha256="dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e"
+cargo_mutants_url="https://github.com/sourcefrog/cargo-mutants/releases/download/v${cargo_mutants_version}/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz"
+cargo_mutants_bin="${cargo_bin}/cargo-mutants"
+
+if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
+  installed_mutants_version=""
+  if [[ -x "$cargo_mutants_bin" ]]; then
+    installed_mutants_version="$("$cargo_mutants_bin" mutants --version 2>/dev/null | awk '{print $2}' || true)"
+  fi
+
+  if [[ "$installed_mutants_version" == "$cargo_mutants_version" ]]; then
+    echo "cargo-mutants ${cargo_mutants_version} already installed; skipping download."
+  else
+    echo "Installing cargo-mutants ${cargo_mutants_version}..."
+    mutants_tmp="$(mktemp -d)"
+    trap 'rm -rf "$mutants_tmp"' EXIT
+    curl --compressed --proto '=https' --tlsv1.2 -fsSL \
+      -o "$mutants_tmp/cargo-mutants.tar.gz" \
+      "$cargo_mutants_url"
+    printf '%s  %s\n' "$cargo_mutants_sha256" "$mutants_tmp/cargo-mutants.tar.gz" | sha256sum -c -
+    tar -xz -f "$mutants_tmp/cargo-mutants.tar.gz" -C "$mutants_tmp"
+    install -m 0755 "$mutants_tmp/cargo-mutants" "$cargo_mutants_bin"
+    rm -rf "$mutants_tmp"
+    trap - EXIT
+  fi
+
+  if ((EUID == 0)); then
+    ln -sfn "$cargo_mutants_bin" "/usr/local/bin/cargo-mutants"
+  else
+    sudo ln -sfn "$cargo_mutants_bin" "/usr/local/bin/cargo-mutants"
+  fi
+fi
+
 echo "Fetching locked Cargo dependencies..."
 cargo fetch --locked
 

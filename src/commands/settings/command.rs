@@ -1127,4 +1127,200 @@ mod tests {
         assert!(settings_write_error_message(user_disabled).contains("user setting"));
         assert!(settings_write_error_message(guild_opted_out).contains("server setting"));
     }
+
+    #[test]
+    fn parses_user_scoped_set_component_ids() {
+        assert_eq!(
+            parse_settings_component_id(&settings_set_custom_id(
+                SettingScope::User,
+                SettingKey::TitleDisplay
+            )),
+            Some(SettingsComponentId::Set(
+                SettingScope::User,
+                SettingKey::TitleDisplay
+            ))
+        );
+        assert_eq!(
+            parse_settings_component_id(&settings_set_custom_id(
+                SettingScope::User,
+                SettingKey::AnalyticsPrivacy
+            )),
+            Some(SettingsComponentId::Set(
+                SettingScope::User,
+                SettingKey::AnalyticsPrivacy
+            ))
+        );
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[tracing::instrument]
+        fn setting_key_strategy() -> impl Strategy<Value = SettingKey> {
+            prop_oneof![
+                Just(SettingKey::TitleDisplay),
+                Just(SettingKey::AnalyticsPrivacy),
+                Just(SettingKey::GuildScores),
+            ]
+        }
+
+        #[tracing::instrument]
+        fn setting_scope_strategy() -> impl Strategy<Value = SettingScope> {
+            prop_oneof![Just(SettingScope::User), Just(SettingScope::Guild)]
+        }
+
+        #[tracing::instrument]
+        fn raw_value_strategy() -> impl Strategy<Value = String> {
+            prop_oneof![
+                Just("matched".to_string()),
+                Just("romaji".to_string()),
+                Just("english".to_string()),
+                Just("native".to_string()),
+                Just("standard".to_string()),
+                Just("opted_out".to_string()),
+                Just("enabled".to_string()),
+                Just("disabled".to_string()),
+                Just("invalid".to_string()),
+                "[a-zA-Z0-9_ :-]{0,20}",
+            ]
+        }
+
+        #[tracing::instrument]
+        fn wrong_prefix_strategy() -> impl Strategy<Value = String> {
+            prop_oneof![
+                Just("search".to_string()),
+                Just("setting".to_string()),
+                Just("settings-panel".to_string()),
+                Just("admin".to_string()),
+                "[a-z0-9_-]{1,12}".prop_filter("must not be settings", |p| p != "settings"),
+            ]
+        }
+
+        #[tracing::instrument(skip(raw_value))]
+        fn expected_settings_write(
+            scope: SettingScope,
+            key: SettingKey,
+            raw_value: &str,
+            guild_available: bool,
+            can_manage_guild: bool,
+        ) -> Option<Result<SettingsWritePlan, SettingsWriteError>> {
+            let value = key.parse_value(raw_value).ok()?;
+            let scope_supported = match (scope, key) {
+                (SettingScope::Guild, SettingKey::AnalyticsPrivacy) => false,
+                (SettingScope::User, SettingKey::GuildScores) => !matches!(
+                    value,
+                    SettingValue::GuildScores(GuildScoresPreference::Disabled)
+                ),
+                (SettingScope::Guild, SettingKey::GuildScores) => !matches!(
+                    value,
+                    SettingValue::GuildScores(GuildScoresPreference::OptedOut)
+                ),
+                _ => true,
+            };
+
+            if !scope_supported {
+                return None;
+            }
+
+            Some(match scope {
+                SettingScope::User => Ok(SettingsWritePlan::User(value)),
+                SettingScope::Guild if !guild_available => Err(SettingsWriteError::MissingGuild),
+                SettingScope::Guild if !can_manage_guild => {
+                    Err(SettingsWriteError::MissingManageGuild)
+                }
+                SettingScope::Guild => Ok(SettingsWritePlan::Guild(value)),
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 192,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn settings_component_ids_round_trip_and_match_prefix(
+                scope in setting_scope_strategy(),
+                key in setting_key_strategy()
+            ) {
+                let overview_id = settings_overview_custom_id();
+                prop_assert!(is_settings_component(&overview_id));
+                prop_assert_eq!(
+                    parse_settings_component_id(&overview_id),
+                    Some(SettingsComponentId::Overview)
+                );
+
+                let category_id = settings_category_custom_id(key);
+                prop_assert!(is_settings_component(&category_id));
+                prop_assert_eq!(
+                    parse_settings_component_id(&category_id),
+                    Some(SettingsComponentId::Category(key))
+                );
+
+                let set_id = settings_set_custom_id(scope, key);
+                prop_assert!(is_settings_component(&set_id));
+                prop_assert_eq!(
+                    parse_settings_component_id(&set_id),
+                    Some(SettingsComponentId::Set(scope, key))
+                );
+            }
+
+            #[test]
+            fn arbitrary_component_ids_never_parse_without_settings_prefix(
+                wrong_prefix in wrong_prefix_strategy(),
+                scope in setting_scope_strategy(),
+                key in setting_key_strategy(),
+                custom_id in "[a-z0-9:_-]{0,40}"
+            ) {
+                let wrong_overview = format!("{wrong_prefix}:overview");
+                let wrong_category = format!("{wrong_prefix}:category:{}", key.as_str());
+                let wrong_set = format!("{wrong_prefix}:set:{}:{}", scope.as_str(), key.as_str());
+
+                for candidate in [&wrong_overview, &wrong_category, &wrong_set] {
+                    prop_assert!(!is_settings_component(candidate));
+                    prop_assert_eq!(parse_settings_component_id(candidate), None);
+                }
+
+                if parse_settings_component_id(&custom_id).is_some() {
+                    prop_assert!(is_settings_component(&custom_id));
+                }
+            }
+
+            #[test]
+            fn guild_writes_and_selects_enforce_server_and_permission_boundaries(
+                scope in setting_scope_strategy(),
+                key in setting_key_strategy(),
+                raw_value in raw_value_strategy(),
+                guild_available in any::<bool>(),
+                can_manage_guild in any::<bool>()
+            ) {
+                let result = plan_settings_write(
+                    scope,
+                    key,
+                    &raw_value,
+                    guild_available,
+                    can_manage_guild,
+                );
+
+                match expected_settings_write(
+                    scope,
+                    key,
+                    &raw_value,
+                    guild_available,
+                    can_manage_guild,
+                ) {
+                    Some(expected) => prop_assert_eq!(result, expected),
+                    None => prop_assert!(matches!(result, Err(SettingsWriteError::InvalidValue(_)))),
+                }
+
+                let select_shown = guild_select_available(key, guild_available, can_manage_guild);
+                prop_assert_eq!(
+                    select_shown,
+                    guild_available && can_manage_guild && key != SettingKey::AnalyticsPrivacy
+                );
+            }
+        }
+    }
 }
