@@ -5,7 +5,28 @@ set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 workflow_file="$repo_root/.github/workflows/build-release.yml"
 temp_dir="$(mktemp -d)"
-trap 'rm -rf "$temp_dir"' EXIT
+cleanup() {
+  local status=$? log
+  if (( status != 0 )) && [[ -f "$temp_dir/current" ]]; then
+    for log in "$(cat "$temp_dir/current")"/{stdout,calls}.log; do
+      if [[ -f "$log" ]]; then
+        echo "--- $log ---" >&2
+        cat "$log" >&2
+      fi
+    done
+  fi
+  rm -rf "$temp_dir"
+}
+trap cleanup EXIT
+
+if ! command -v timeout >/dev/null; then
+  if ! command -v gtimeout >/dev/null; then
+    echo 'GNU timeout is required. On macOS, run: brew install coreutils' >&2
+    exit 1
+  fi
+  ln -s "$(command -v gtimeout)" "$temp_dir/timeout"
+  export PATH="$temp_dir:$PATH"
+fi
 
 extracted_script="$temp_dir/restart-service.sh"
 
@@ -46,6 +67,7 @@ bash -n "$extracted_script"
 setup_case() {
   local name=$1
   local case_dir="$temp_dir/$name"
+  printf '%s\n' "$case_dir" > "$temp_dir/current"
   mkdir -p "$case_dir/deploy/annie-mei.new" "$case_dir/bin" "$case_dir/state"
 
   printf '#!/usr/bin/env bash\necho old-binary\n' > "$case_dir/deploy/annie-mei"
