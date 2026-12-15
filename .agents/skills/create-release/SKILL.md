@@ -92,11 +92,20 @@ disable signing/hooks, retry a failed Git operation, or relax a rule automatical
    restarting production, or relaxing controls.
 4. Before a factory deployment, verify and record the existing rollback method,
    data compatibility, and previous known-good artifact/revision retained for the
-   entire observation and repair window. The current workflow deletes its local
-   startup backup after successful startup; that backup is not a post-deploy
-   rollback plan. Verify another retained artifact or reproducible redeployment
-   path without executing it. If no usable recovery path is established, block
-   deployment and report the missing prerequisite; this policy does not create one.
+   entire observation and repair window, and initialize the local launch monitor
+   state with `python3 .agents/skills/create-release/scripts/launch_monitor.py init`:
+   - `build-release.yml` retains the previous binary, `mei.jpg`, `VERSION`,
+     `SHA256SUMS`, and `METADATA` in `/opt/annie-mei/recovery/last-known-good`
+     after startup succeeds, and supports `operation=rollback` to redeploy an
+     existing GitHub Release's `annie-mei` and `mei.jpg` assets without rebuilding.
+   - Bounded repair deploys pass `-f preserve_recovery=true` so they do not
+     overwrite the pre-incident recovery snapshot.
+   - Startup-only temporary backups (`*.backup`) are still removed on startup
+     success and are not a post-deploy rollback plan on their own.
+   - Verify that the previous known-good GitHub Release still has `annie-mei`
+     and `mei.jpg` assets and that the candidate has no irreversible data
+     incompatibility without executing a rollback. If no usable recovery path is
+     established, block deployment and report the missing prerequisite.
 5. Report repository, commit, version, tag, signer fingerprint, checks with their
    evidence/time, remaining unknowns, and current authorization. Overall preflight
    is `blocked` if any check fails, otherwise `unknown` if required evidence is
@@ -202,30 +211,93 @@ Also verify:
   `continue-on-error`; disclose gaps rather than relying on the overall green run
 
 For factory deployments, complete the shared policy's smoke tests and 30-minute
-Sentry observation against the recorded baseline before reporting healthy delivery.
-Use the existing monitoring mechanism and identify its owner; if unavailable,
-report the gap rather than claiming a monitor is running. Apply its two-repair
-limit and postmortem/prevention-ticket requirements to attributable regressions.
+Sentry observation against the recorded baseline using
+`.agents/skills/create-release/scripts/launch_monitor.py` before reporting
+healthy delivery.
+
+### Post-startup Launch Monitoring and Bounded Recovery
+
+Keep automation boundaries explicit:
+
+- **`launch_monitor.py` owns** local per-launch state, pre-deploy recovery and
+  baseline validation, single-deployment tracking per `commit:run_id` (ignoring
+  `push` cache-warmer and non-tag runs, deduplicating events and observations),
+  running-revision and smoke-test evaluation (rejecting auth `/healthz` alone as
+  bot readiness), 30-minute baseline comparison (treating missing traffic,
+  telemetry, or smoke evidence as `unverified`), bounded recovery decisions
+  (attributable regressions only, at most 2 gated repairs, restarted 30-minute
+  windows on redeploy, safe rollback vs. escalation), and rendering the
+  postmortem + single unassigned backlog prevention payload.
+- **The supervising Amp thread owns** live external reads and authorized actions:
+  reading Sentry through Amp's connected Sentry integration (never assuming
+  `SENTRY_AUTH_TOKEN` release-upload credentials have read permission), inspecting
+  GitHub workflow runs and release assets, running/collecting affected Discord
+  command smoke evidence, alerting the owner immediately on serious regressions
+  or unsafe rollbacks, landing gated repair PRs/tags/dispatches (with
+  `-f preserve_recovery=true`), dispatching authorized rollbacks, and creating
+  or reusing the single linked unassigned backlog issue in Linear after an
+  incident.
+
+Run the monitor commands against a local state file (for example under
+`.amp/in/orb-backup/`):
+
+```bash
+# 1. Pre-deploy gate (known-good artifact, data compatibility, rollback path, Sentry baseline)
+python3 .agents/skills/create-release/scripts/launch_monitor.py init \
+  --state .amp/in/orb-backup/launch-vX.Y.Z.json --input predeploy.json
+
+# 2. Track workflow events (ignores push/non-tag cache builds; deduplicates events)
+python3 .agents/skills/create-release/scripts/launch_monitor.py ingest-event \
+  --state .amp/in/orb-backup/launch-vX.Y.Z.json --input event.json
+
+# 3. Record running revision and affected command smoke tests
+python3 .agents/skills/create-release/scripts/launch_monitor.py record-verification \
+  --state .amp/in/orb-backup/launch-vX.Y.Z.json --input verification.json
+
+# 4. Observe Sentry release vs. baseline across the 30-minute window
+python3 .agents/skills/create-release/scripts/launch_monitor.py observe \
+  --state .amp/in/orb-backup/launch-vX.Y.Z.json --input observation.json
+
+# 5. After any failed deployment, repair, rollback, or escalation, record postmortem
+python3 .agents/skills/create-release/scripts/launch_monitor.py record-incident \
+  --state .amp/in/orb-backup/launch-vX.Y.Z.json --input incident.json \
+  --postmortem-out .amp/in/orb-backup/postmortem-vX.Y.Z.md
+```
 
 ## Rollback Procedure
 
 The factory policy authorizes restoring the recorded previous known-good deployment
-through an existing, data-compatible rollback path after two failed repairs or when
-the bot is down. Verify recovery and notify the owner. Otherwise obtain specific
-rollback approval. Tag replacement/deletion, protection changes, destructive data
-operations, and incompatible rollbacks remain excluded and require a separate safe
-recovery decision. Deleting a release or tag does not roll back a running service;
-never use destructive cleanup as a retry.
+through the existing, data-compatible rollback path after two failed repairs or
+when the bot is down:
 
-## Validate this skill's checker
+```bash
+gh workflow run build-release.yml --repo github.com/annie-mei/annie-mei \
+  --ref main -f ref=vKNOWN_GOOD -f operation=rollback -f preserve_recovery=true
+```
+
+This downloads the pinned `annie-mei` and `mei.jpg` assets from the existing
+GitHub Release for `vKNOWN_GOOD`, preserves the host recovery snapshot in
+`/opt/annie-mei/recovery/last-known-good`, and runs the full ANNIE-161 startup
+readiness checks before completing. After rollback succeeds, verify the running
+revision and affected command smoke checks with `record-verification`, notify
+the owner, and record the incident postmortem plus one unassigned backlog
+prevention follow-up. Otherwise obtain specific rollback approval. Tag
+replacement/deletion, protection changes, destructive data operations, and
+incompatible rollbacks remain excluded and require a separate safe recovery
+decision. Deleting a release or tag does not roll back a running service; never
+use destructive cleanup as a retry.
+
+## Validate this skill's checkers
 
 ```bash
 python3 .agents/skills/create-release/scripts/test_preflight.py -v
+python3 .agents/skills/create-release/scripts/test_launch_monitor.py -v
 ```
 
-Tests use disposable repositories and generated SSH keys with fixture GitHub reads.
-They do not require personal credentials or change real tags or remote state.
-The same command runs in `scripts/verify.sh` and the Cargo Test CI workflow.
+Tests use disposable repositories, generated SSH keys, offline fixture payloads,
+and a simulated clock (`--now`). They do not require personal credentials or
+change real tags, Sentry state, or remote deployments. Both commands run in
+`scripts/verify.sh` and the Cargo Test CI workflow.
 
 ## Notes
 
