@@ -54,7 +54,7 @@ pub async fn run_migrations(pool: &DbPool) -> Result<(), sqlx::migrate::MigrateE
         .execute(&mut *connection)
         .await?;
 
-    info!("Database migrations completed");
+    info!(target: "annie_mei_readiness", "Database migrations completed");
     Ok(())
 }
 
