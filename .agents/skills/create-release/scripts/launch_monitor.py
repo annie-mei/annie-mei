@@ -290,7 +290,7 @@ def cmd_plan_repair(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     path = Path(args.state)
     state = read_json(path)
     spec = read_json(args.input)
-    if state["status"] not in {"repair_required", "regression_detected", "deploy_failed"}:
+    if state["status"] != "repair_required":
         raise MonitorError(f"Cannot plan repair in status '{state['status']}'")
     if any(p["role"] == "repair" and p["run_id"] is None for p in state["planned_deployments"]):
         raise MonitorError("A planned repair has not been dispatched/ingested yet")
@@ -421,7 +421,9 @@ def cmd_ingest_event(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             else:
                 alerts.append(alert(state, "critical", "release_deploy_failed", f"Release run {run_id} for {tag} failed", now, dep_key))
                 bot_down = bool(ev.get("bot_down", False))
-                attr = ev.get("attributable", True if dep["role"] == "repair" else None)
+                attr = ev.get("attributable")
+                if attr is not None and not isinstance(attr, bool):
+                    raise MonitorError("event.attributable must be boolean or null")
                 if bot_down or (dep["role"] == "repair" and state["repairs_attempted"] >= MAX_REPAIRS):
                     recovery = decide_recovery(state, dep, bot_down=bot_down, attributable=attr, reason=str(ev.get("attribution_reason") or "startup failed"))
                     state["status"] = {"rollback": "rollback_required", "repair": "repair_required", "investigate_attribution": "regression_detected"}.get(recovery["decision"], "escalated")
@@ -519,6 +521,8 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         return {"action": "observe", "disposition": "duplicate", "observation_id": obs_id, "deployment_key": dep["deployment_key"], "state_status": state["status"]}, 0
 
     observed_at = parse_ts(sample["observed_at"], "observed_at") if sample.get("observed_at") else now
+    if observed_at > now:
+        raise MonitorError("observed_at cannot be in the future")
     attr = sample.get("attributable")
     if attr is not None and not isinstance(attr, bool):
         raise MonitorError("observation.attributable must be boolean or null")

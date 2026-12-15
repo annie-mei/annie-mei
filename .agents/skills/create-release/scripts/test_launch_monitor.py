@@ -159,6 +159,26 @@ class LaunchMonitorTests(unittest.TestCase):
         code, _ = self.cli("record-verification", payload=verification("v3.12.0"), now="2026-12-15T20:06:00Z")
         self.assertEqual(code, 0)
 
+    def test_future_sample_cannot_close_the_window(self) -> None:
+        self.start_verified_launch()
+        sample = obs_sample("early", observed_at="2026-12-15T20:35:00Z",
+                            window_start="2026-12-15T20:05:00Z", window_end="2026-12-15T20:35:00Z")
+        code, result = self.cli("observe", payload=sample, now="2026-12-15T20:06:00Z")
+        self.assertEqual(code, 1, result)
+        self.assertIn("future", result["error"])
+
+    def test_unknown_attribution_cannot_authorize_a_repair(self) -> None:
+        self.start_verified_launch()
+        now = "2026-12-15T20:10:00Z"
+        sample = obs_sample("uncertain", observed_at=now, window_start="2026-12-15T20:05:00Z",
+                            window_end=now, new_issues=1, attributable=None)
+        _, report = self.cli("observe", payload=sample, now=now)
+        self.assertEqual(report["evaluation"]["recovery"]["decision"], "investigate_attribution")
+        repair = {"tag": "v3.12.1", "commit": SHA_REP1, "data_compatibility": {"status": "compatible"}}
+        code, result = self.cli("plan-repair", payload=repair, now=now)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(json.loads(self.state.read_text())["repairs_attempted"], 0)
+
     def test_healthy_full_window_and_cache_builds_ignored(self) -> None:
         code, init = self.cli("init", payload=predeploy(), now="2026-12-15T20:00:00Z")
         self.assertEqual(code, 0)
@@ -290,7 +310,11 @@ class LaunchMonitorTests(unittest.TestCase):
         code, p2 = self.cli("plan-repair", payload={"tag": "v3.12.2", "commit": SHA_REP2, "data_compatibility": {"status": "compatible", "reason": "Still code-only"}}, now="2026-12-15T20:35:00Z")
         self.assertEqual((code, p2["repair_number"]), (0, 2))
         code, d2 = self.cli("ingest-event", payload=wf_event("ev-rep2-fail", run_id=202, commit=SHA_REP2, ref="v3.12.2", conclusion="failure", deploy_job="failure", completed_at="2026-12-15T20:40:00Z"), now="2026-12-15T20:40:00Z")
-        self.assertEqual((code, d2["state_status"], d2["recovery"]["decision"]), (0, "rollback_required", "rollback"))
+        self.assertEqual((code, d2["recovery"]["decision"]), (0, "investigate_attribution"))
+        code, confirmed = self.cli("observe", payload={"observation_id": "confirmed-failure", "attributable": True,
+                                   "attribution_reason": "Repair failed during bot startup"}, now="2026-12-15T20:40:30Z")
+        self.assertEqual((code, confirmed["state_status"], confirmed["evaluation"]["recovery"]["decision"]),
+                         (1, "rollback_required", "rollback"))
 
         # 3rd repair cannot be planned.
         code, p3 = self.cli("plan-repair", payload={"tag": "v3.12.3", "commit": SHA_REP3, "data_compatibility": {"status": "compatible"}}, now="2026-12-15T20:41:00Z")
