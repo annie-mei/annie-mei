@@ -306,8 +306,8 @@ mod tests {
 
         fn reference_kana_spaced_romaji(input: &str) -> String {
             let chars: Vec<char> = input.chars().collect();
-            let mut segments: Vec<String> = Vec::new();
-            let mut current = String::new();
+            let mut segments: Vec<String> = Vec::default();
+            let mut current = String::default();
 
             for (index, &ch) in chars.iter().enumerate() {
                 let is_medial_particle =
