@@ -29,25 +29,43 @@ if ! command -v timeout >/dev/null; then
 fi
 
 extracted_script="$temp_dir/restart-service.sh"
+metadata_script="$temp_dir/release-meta.sh"
+rollback_download_script="$temp_dir/rollback-download.sh"
 
-# Extract the exact remote bash script from the "Restart service" step and verify
-# the follow-up auth /healthz step is preserved immediately after it.
-python3 - "$workflow_file" "$extracted_script" <<'PY'
+# Extract the exact workflow bash scripts ("Determine release metadata",
+# "Download and verify rollback release assets", and "Restart service") and
+# verify the follow-up auth /healthz step is preserved immediately after restart.
+python3 - "$workflow_file" "$extracted_script" "$metadata_script" "$rollback_download_script" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 workflow_path = Path(sys.argv[1])
-out_path = Path(sys.argv[2])
+out_path, meta_path, dl_path = map(Path, sys.argv[2:5])
 text = workflow_path.read_text()
 
+def extract(pattern: str, label: str) -> str:
+    match = re.search(pattern, text, re.DOTALL)
+    assert match, f"Could not find {label} in build-release.yml"
+    lines = match.group(1).splitlines()
+    non_empty = [line for line in lines if line.strip()]
+    indent = min(len(line) - len(line.lstrip(" ")) for line in non_empty)
+    return "\n".join(line[indent:] if len(line) >= indent else "" for line in lines) + "\n"
+
+meta_path.write_text(extract(
+    r"- name: Determine release metadata\n.*?run: \|\n(.*?)\n[ ]*- name: Install Rust\n",
+    "Determine release metadata step",
+))
+dl_path.write_text(extract(
+    r"- name: Download and verify rollback release assets\n.*?run: \|\n(.*?)\n[ ]*- name: Install cloudflared\n",
+    "Download and verify rollback release assets step",
+))
 restart_match = re.search(
     r"- name: Restart service\n.*?ssh oci-via-cloudflare bash -s -- \"\$RELEASE_TAG\" <<'EOF'\n(.*?)\n[ ]*EOF\n",
     text,
     re.DOTALL,
 )
 assert restart_match, "Could not find Restart service ssh heredoc in build-release.yml"
-
 healthz_match = re.search(
     r"- name: Verify /healthz over Cloudflare\n.*?https://\$\{\{ secrets\.AUTH_HEALTHZ_HOSTNAME \}\}/healthz",
     text[restart_match.end():],
@@ -58,11 +76,12 @@ assert healthz_match, "Verify /healthz over Cloudflare step missing after Restar
 lines = restart_match.group(1).splitlines()
 non_empty = [line for line in lines if line.strip()]
 indent = min(len(line) - len(line.lstrip(" ")) for line in non_empty)
-dedented = "\n".join(line[indent:] if len(line) >= indent else "" for line in lines) + "\n"
-out_path.write_text(dedented)
+out_path.write_text("\n".join(line[indent:] if len(line) >= indent else "" for line in lines) + "\n")
 PY
 
 bash -n "$extracted_script"
+bash -n "$metadata_script"
+bash -n "$rollback_download_script"
 
 setup_case() {
   local name=$1
@@ -470,5 +489,98 @@ assert_contains "$c14/deploy/annie-mei" "old-binary"
 assert_contains "$c14/deploy/mei.jpg" "old-image"
 assert_contains "$c14/deploy/VERSION" "v3.2.0"
 assert_contains "$c14/state/running" "running"
+
+# 15. Pinned rollback metadata verification: tag commit + SHA256 inputs required and checked
+meta_dir="$temp_dir/meta"
+mkdir -p "$meta_dir"
+git -C "$meta_dir" init --quiet
+git -C "$meta_dir" config user.email test@example.com
+git -C "$meta_dir" config user.name Test
+git -C "$meta_dir" config commit.gpgSign false
+printf '[package]\nname = "annie-mei"\nversion = "3.11.1"\n' > "$meta_dir/Cargo.toml"
+git -C "$meta_dir" add Cargo.toml
+git -C "$meta_dir" commit --quiet -m "release v3.11.1"
+kg_sha="$(git -C "$meta_dir" rev-parse HEAD)"
+git -C "$meta_dir" -c tag.gpgSign=false tag v3.11.1 "$kg_sha"
+bin_hash="1111111111111111111111111111111111111111111111111111111111111111"
+img_hash="2222222222222222222222222222222222222222222222222222222222222222"
+
+run_meta() {
+  local out_file="$meta_dir/out"
+  : > "$out_file"
+  set +e
+  (
+    cd "$meta_dir"
+    export GITHUB_OUTPUT="$out_file"
+    export "$@"
+    bash "$metadata_script"
+  ) > "$meta_dir/stdout.log" 2>&1
+  local status=$?
+  set -e
+  printf '%s\n' "$status"
+}
+
+status=$(run_meta EVENT_NAME="push" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback")
+test "$status" -eq 0
+assert_contains "$meta_dir/out" "is_release=false"
+assert_contains "$meta_dir/out" "operation=deploy"
+
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback" \
+  INPUT_ROLLBACK_COMMIT="$kg_sha" INPUT_ROLLBACK_BINARY_SHA256="$bin_hash" INPUT_ROLLBACK_IMAGE_SHA256="$img_hash")
+test "$status" -eq 0
+assert_contains "$meta_dir/out" "is_release=true"
+assert_contains "$meta_dir/out" "operation=rollback"
+assert_contains "$meta_dir/out" "rollback_binary_sha256=$bin_hash"
+
+# Mismatched rollback commit SHA fails before staging
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback" \
+  INPUT_ROLLBACK_COMMIT="0000000000000000000000000000000000000000" \
+  INPUT_ROLLBACK_BINARY_SHA256="$bin_hash" INPUT_ROLLBACK_IMAGE_SHA256="$img_hash")
+test "$status" -ne 0
+assert_contains "$meta_dir/stdout.log" "does not match expected"
+
+# Missing/invalid SHA256 digest fails before staging
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback" \
+  INPUT_ROLLBACK_COMMIT="$kg_sha" INPUT_ROLLBACK_BINARY_SHA256="not-a-sha" INPUT_ROLLBACK_IMAGE_SHA256="$img_hash")
+test "$status" -ne 0
+assert_contains "$meta_dir/stdout.log" "64-character lowercase SHA256 digests"
+
+# 16. Rollback asset download verifies SHA256 digests for both annie-mei and mei.jpg and rejects tampering
+dl_dir="$temp_dir/rollback-dl"
+mkdir -p "$dl_dir/bin" "$dl_dir/assets" "$dl_dir/work"
+printf 'known-good-binary\n' > "$dl_dir/assets/annie-mei"
+printf 'known-good-image\n' > "$dl_dir/assets/mei.jpg"
+good_bin_sha="$(sha256sum "$dl_dir/assets/annie-mei" | awk '{print $1}')"
+good_img_sha="$(sha256sum "$dl_dir/assets/mei.jpg" | awk '{print $1}')"
+
+cat > "$dl_dir/bin/gh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "$dl_dir/assets/annie-mei" ./annie-mei
+cp "$dl_dir/assets/mei.jpg" ./mei.jpg
+EOF
+chmod +x "$dl_dir/bin/gh"
+
+(
+  cd "$dl_dir/work"
+  PATH="$dl_dir/bin:$PATH" GITHUB_REPOSITORY="annie-mei/annie-mei" RELEASE_TAG="v3.11.1" \
+    ROLLBACK_BINARY_SHA256="$good_bin_sha" ROLLBACK_IMAGE_SHA256="$good_img_sha" \
+    bash "$rollback_download_script"
+) > "$dl_dir/ok.log" 2>&1
+test -x "$dl_dir/work/annie-mei"
+
+# Tampered asset digest must fail closed
+printf 'tampered-binary\n' > "$dl_dir/assets/annie-mei"
+set +e
+(
+  cd "$dl_dir/work"
+  PATH="$dl_dir/bin:$PATH" GITHUB_REPOSITORY="annie-mei/annie-mei" RELEASE_TAG="v3.11.1" \
+    ROLLBACK_BINARY_SHA256="$good_bin_sha" ROLLBACK_IMAGE_SHA256="$good_img_sha" \
+    bash "$rollback_download_script"
+) > "$dl_dir/bad.log" 2>&1
+status=$?
+set -e
+test "$status" -ne 0
+assert_contains "$dl_dir/bad.log" "FAILED"
 
 echo "All deploy readiness workflow tests passed"

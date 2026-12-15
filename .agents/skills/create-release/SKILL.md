@@ -90,13 +90,20 @@ disable signing/hooks, retry a failed Git operation, or relax a rule automatical
    permission, validity of deployment secrets, or future service readiness. Record
    these untested capabilities explicitly as `unknown`; do not probe by dispatching,
    restarting production, or relaxing controls.
-4. Before a factory deployment, verify and record the existing rollback method,
-   data compatibility, and previous known-good artifact/revision retained for the
-   entire observation and repair window. The current workflow deletes its local
-   startup backup after successful startup; that backup is not a post-deploy
-   rollback plan. Verify another retained artifact or reproducible redeployment
-   path without executing it. If no usable recovery path is established, block
-   deployment and report the missing prerequisite; this policy does not create one.
+4. Before a factory deployment, verify and record the existing durable rollback
+   path (pinned GitHub Release assets), data compatibility, and previous
+   known-good revision (`tag`, peeled 40-char `commit`, and 64-char SHA256
+   digests for `annie-mei` and `mei.jpg`), then initialize local monitor state
+   with `launch_monitor.py init`:
+   - `build-release.yml` deletes temporary `*.backup` files after startup
+     succeeds; those backups handle startup failures only.
+   - Durable post-deploy recovery uses `build-release.yml` with
+     `operation=rollback` plus `rollback_commit`, `rollback_binary_sha256`, and
+     `rollback_image_sha256`, which verifies tag commit + asset SHA256 digests
+     before staging and runs the full ANNIE-161 startup readiness loop.
+   - Read known-good asset digests without executing a rollback via
+     `gh release view vKNOWN_GOOD --repo annie-mei/annie-mei --json assets`. If
+     assets, digests, or data compatibility are missing/unsafe, block deployment.
 5. Report repository, commit, version, tag, signer fingerprint, checks with their
    evidence/time, remaining unknowns, and current authorization. Overall preflight
    is `blocked` if any check fails, otherwise `unknown` if required evidence is
@@ -202,30 +209,146 @@ Also verify:
   `continue-on-error`; disclose gaps rather than relying on the overall green run
 
 For factory deployments, complete the shared policy's smoke tests and 30-minute
-Sentry observation against the recorded baseline before reporting healthy delivery.
-Use the existing monitoring mechanism and identify its owner; if unavailable,
-report the gap rather than claiming a monitor is running. Apply its two-repair
-limit and postmortem/prevention-ticket requirements to attributable regressions.
+Sentry observation against the recorded baseline using
+`.agents/skills/create-release/scripts/launch_monitor.py` before reporting
+healthy delivery.
+
+### Post-startup Launch Monitoring and Bounded Recovery
+
+**Automation ownership:**
+- **`launch_monitor.py` automates** local per-launch JSON state, pre-deploy
+  validation (pinned release asset SHA256 digests, data compatibility, explicit
+  timestamped Sentry baseline), single-deployment tracking per `commit:run_id`
+  (ignoring `push`/non-tag cache runs, rejecting unplanned tags, deduplicating
+  events while merging late job-log evidence), running-revision and affected
+  command smoke checks (rejecting auth `/healthz` alone), full-window 30-minute
+  rate-normalized error and traffic comparison (never letting a lone point
+  sample, missing baseline, wrong release, or silence pass as healthy), sticky
+  regression locks, bounded recovery (attributable only, max 2 registered
+  repairs via `plan-repair` with fresh data compatibility, immediate safe
+  rollback or escalation), and postmortem + single unassigned backlog follow-up
+  generation.
+- **The supervising Amp thread owns** live external reads and authorized actions:
+  reading Sentry through Amp's connected Sentry integration (never assuming
+  `SENTRY_AUTH_TOKEN` upload credentials can read), inspecting GitHub runs/logs
+  and release asset digests, executing/collecting affected Discord command smoke
+  evidence, alerting the owner immediately on serious regressions/escalations
+  (direct message/mention in the active Amp thread plus `notify_user` push
+  notification when available), implementing gated repair PRs/tags/dispatches,
+  dispatching pinned rollbacks, and creating/reusing one unassigned backlog
+  issue in Linear.
+
+**Commands and input examples** (store state under `.amp/in/orb-backup/`):
+
+```bash
+# 1. Pre-deploy init (exit 0=ready, 1=blocked, 2=unknown)
+python3 .agents/skills/create-release/scripts/launch_monitor.py init \
+  --state .amp/in/orb-backup/launch-v3.12.0.json --input - <<'JSON'
+{
+  "ticket": "ANNIE-242",
+  "affected_commands": ["ping", "anime"],
+  "candidate": {"tag": "v3.12.0", "commit": "<40-char-sha>", "sentry_release": "annie-mei@3.12.0"},
+  "known_good": {
+    "tag": "v3.11.1",
+    "commit": "<40-char-known-good-sha>",
+    "assets": {"annie-mei": "<64-char-sha256>", "mei.jpg": "<64-char-sha256>"}
+  },
+  "data_compatibility": {"status": "compatible", "reason": "No irreversible migrations"},
+  "rollback_path": {"method": "github_release_assets", "verified_without_execution": true},
+  "sentry_baseline": {
+    "organization": "annie-mei", "project": "annie-mei", "source": "amp_sentry_mcp",
+    "access_status": "verified", "captured_at": "2026-12-15T20:00:00Z",
+    "window_minutes": 1440, "error_events": 0, "unresolved_issues": 0, "traffic_events": 480
+  }
+}
+JSON
+
+# 2. Ingest workflow event (ignores cache builds; deduplicates; merges late Sentry step logs)
+python3 .agents/skills/create-release/scripts/launch_monitor.py ingest-event \
+  --state .amp/in/orb-backup/launch-v3.12.0.json --input - <<'JSON'
+{
+  "event_id": "run-200-completed", "event_name": "workflow_dispatch", "requested_ref": "v3.12.0",
+  "run_id": 200, "commit": "<40-char-sha>", "operation": "deploy", "workflow_status": "completed",
+  "conclusion": "success", "deploy_job_conclusion": "success",
+  "sentry_release_step": "success", "completed_at": "2026-12-15T20:05:00Z"
+}
+JSON
+
+# 3. Record running revision + affected Discord command smoke checks
+python3 .agents/skills/create-release/scripts/launch_monitor.py record-verification \
+  --state .amp/in/orb-backup/launch-v3.12.0.json --input - <<'JSON'
+{
+  "running_revision": {"observed_tag": "v3.12.0", "observed_version": "3.12.0", "startup_ready": true, "invocation_id": "<systemd-invocation-id>"},
+  "smoke_tests": {"auth_healthz_only": false, "commands": [{"name": "ping", "status": "passed"}, {"name": "anime", "status": "passed"}]}
+}
+JSON
+
+# 4. Record Sentry observation covering [window_start, window_end] (cumulative or contiguous windows must cover full 30m)
+python3 .agents/skills/create-release/scripts/launch_monitor.py observe \
+  --state .amp/in/orb-backup/launch-v3.12.0.json --input - <<'JSON'
+{
+  "observation_id": "obs-30m", "observed_at": "2026-12-15T20:35:00Z",
+  "window_start": "2026-12-15T20:05:00Z", "window_end": "2026-12-15T20:35:00Z",
+  "source": "amp_sentry_mcp", "telemetry_status": "available", "sentry_release": "annie-mei@3.12.0",
+  "error_events": 0, "new_issues": 0, "critical_errors": 0, "traffic_events": 12, "service_active": true
+}
+JSON
+
+# 5. Before dispatching a gated repair (max 2), register it with fresh data compatibility against known-good
+python3 .agents/skills/create-release/scripts/launch_monitor.py plan-repair \
+  --state .amp/in/orb-backup/launch-v3.12.0.json --input - <<'JSON'
+{"tag": "v3.12.1", "commit": "<40-char-repair-sha>", "data_compatibility": {"status": "compatible", "reason": "Code-only fix"}}
+JSON
+
+# 6. After any failed deploy, repair, rollback, or escalation, write postmortem + 1 unassigned backlog payload
+python3 .agents/skills/create-release/scripts/launch_monitor.py record-incident \
+  --state .amp/in/orb-backup/launch-v3.12.0.json --postmortem-out .amp/in/orb-backup/postmortem.md --input incident.json
+```
+
+**Owner alert rule:** Whenever `launch_monitor.py` emits an alert with
+`"owner_action": "notify_owner_immediately"` (serious regression, failed
+deployment/rollback, repair cap exhausted, or unsafe rollback), immediately
+report the revision, impact, evidence, and action taken or decision needed to
+the owner in the supervising Amp thread (and call `amp.notify_user` when
+available) before pausing or continuing recovery.
 
 ## Rollback Procedure
 
-The factory policy authorizes restoring the recorded previous known-good deployment
-through an existing, data-compatible rollback path after two failed repairs or when
-the bot is down. Verify recovery and notify the owner. Otherwise obtain specific
-rollback approval. Tag replacement/deletion, protection changes, destructive data
-operations, and incompatible rollbacks remain excluded and require a separate safe
-recovery decision. Deleting a release or tag does not roll back a running service;
-never use destructive cleanup as a retry.
+The factory policy authorizes restoring the recorded previous known-good
+deployment through the pinned GitHub Release rollback path after two failed
+repairs or when the bot is down (only while `safe_to_rollback` is `true`):
 
-## Validate this skill's checker
+```bash
+gh workflow run build-release.yml --repo github.com/annie-mei/annie-mei --ref main \
+  -f ref=vKNOWN_GOOD \
+  -f operation=rollback \
+  -f rollback_commit=FULL_KNOWN_GOOD_SHA \
+  -f rollback_binary_sha256=KNOWN_GOOD_BINARY_SHA256 \
+  -f rollback_image_sha256=KNOWN_GOOD_IMAGE_SHA256
+```
+
+`build-release.yml` verifies that `refs/tags/vKNOWN_GOOD` peels to
+`rollback_commit`, downloads `annie-mei` and `mei.jpg` from that GitHub
+Release, checks both SHA256 digests with `sha256sum --check --strict` before
+staging, and runs the full ANNIE-161 startup readiness loop. After rollback
+succeeds, verify the restored revision and affected command smoke checks via
+`record-verification`, notify the owner, and record the incident postmortem plus
+one unassigned backlog follow-up. If rollback itself fails startup or regresses,
+stop automatic recovery and escalate immediately. Tag replacement/deletion,
+protection changes, destructive data operations, and incompatible rollbacks
+remain excluded and require a separate safe recovery decision.
+
+## Validate this skill's checkers
 
 ```bash
 python3 .agents/skills/create-release/scripts/test_preflight.py -v
+python3 .agents/skills/create-release/scripts/test_launch_monitor.py -v
 ```
 
-Tests use disposable repositories and generated SSH keys with fixture GitHub reads.
-They do not require personal credentials or change real tags or remote state.
-The same command runs in `scripts/verify.sh` and the Cargo Test CI workflow.
+Tests use disposable repositories, generated SSH keys, offline fixture payloads,
+and a simulated clock (`--now`). They require no personal credentials and make
+no live GitHub, Sentry, or production changes. Both run in `scripts/verify.sh`
+and the Cargo Test CI workflow.
 
 ## Notes
 

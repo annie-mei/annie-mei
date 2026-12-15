@@ -5,6 +5,26 @@ on:
         description: "Tag, branch, or SHA to build; deploys only when this resolves to a vX.Y.Z tag"
         required: true
         default: "main"
+      operation:
+        description: "deploy (default) builds and deploys a vX.Y.Z tag; rollback restores a verified previous vX.Y.Z GitHub Release"
+        required: false
+        default: "deploy"
+        type: choice
+        options:
+          - deploy
+          - rollback
+      rollback_commit:
+        description: "Rollback only: expected 40-char commit SHA peeled from the known-good vX.Y.Z tag"
+        required: false
+        default: ""
+      rollback_binary_sha256:
+        description: "Rollback only: expected 64-char SHA256 hex digest of the known-good annie-mei release asset"
+        required: false
+        default: ""
+      rollback_image_sha256:
+        description: "Rollback only: expected 64-char SHA256 hex digest of the known-good mei.jpg release asset"
+        required: false
+        default: ""
   push:
     branches:
       - "main"
@@ -24,6 +44,9 @@ jobs:
     outputs:
       is_release: ${{ steps.release-meta.outputs.is_release }}
       tag_name: ${{ steps.release-meta.outputs.tag_name }}
+      operation: ${{ steps.release-meta.outputs.operation }}
+      rollback_binary_sha256: ${{ steps.release-meta.outputs.rollback_binary_sha256 }}
+      rollback_image_sha256: ${{ steps.release-meta.outputs.rollback_image_sha256 }}
     env:
       CARGO_TERM_COLOR: always
     steps:
@@ -32,22 +55,36 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
           fetch-depth: 0
-      - name: Install Rust
-        run: |
-          toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2 }' rust-toolchain.toml)"
-          rustup toolchain install "$toolchain" --profile minimal
-      - name: Install dependencies
-        run: apt-get update && apt-get install -y libpq-dev
       - name: Determine release metadata
         id: release-meta
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_REF: ${{ inputs.ref }}
+          INPUT_OPERATION: ${{ inputs.operation }}
+          INPUT_ROLLBACK_COMMIT: ${{ inputs.rollback_commit }}
+          INPUT_ROLLBACK_BINARY_SHA256: ${{ inputs.rollback_binary_sha256 }}
+          INPUT_ROLLBACK_IMAGE_SHA256: ${{ inputs.rollback_image_sha256 }}
         run: |
+          set -euo pipefail
           version="$(awk -F'"' '/^[[:space:]]*version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
           release="annie-mei@${version}"
           requested_ref="${INPUT_REF}"
+          operation="${INPUT_OPERATION:-deploy}"
+          rollback_commit="${INPUT_ROLLBACK_COMMIT:-}"
+          rollback_binary_sha256="${INPUT_ROLLBACK_BINARY_SHA256:-}"
+          rollback_image_sha256="${INPUT_ROLLBACK_IMAGE_SHA256:-}"
           tag_name=""
+
+          if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+            operation="deploy"
+            requested_ref=""
+          fi
+
+          if [[ "$operation" != "deploy" && "$operation" != "rollback" ]]; then
+            echo "::error::Unsupported operation '${operation}'; expected deploy or rollback"
+            exit 1
+          fi
 
           if [[ "$requested_ref" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             tag_name="${requested_ref#refs/tags/}"
@@ -64,11 +101,47 @@ jobs:
             fi
           fi
 
+          if [[ "$operation" == "rollback" ]]; then
+            if [[ "$is_release" != "true" ]]; then
+              echo "::error::Rollback requires an explicit vX.Y.Z tag ref"
+              exit 1
+            fi
+            if [[ ! "$rollback_commit" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Rollback requires a 40-character lowercase rollback_commit SHA"
+              exit 1
+            fi
+            if ! tag_commit="$(git rev-parse --verify "refs/tags/${tag_name}^{commit}" 2>/dev/null)"; then
+              echo "::error::Rollback tag refs/tags/${tag_name} could not be resolved"
+              exit 1
+            fi
+            head_commit="$(git rev-parse --verify HEAD)"
+            if [[ "$tag_commit" != "$rollback_commit" || "$head_commit" != "$rollback_commit" ]]; then
+              echo "::error::Rollback tag ${tag_name} (${tag_commit}) / checkout (${head_commit}) does not match expected ${rollback_commit}"
+              exit 1
+            fi
+            if [[ ! "$rollback_binary_sha256" =~ ^[0-9a-f]{64}$ || ! "$rollback_image_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Rollback requires 64-character lowercase SHA256 digests for annie-mei and mei.jpg"
+              exit 1
+            fi
+          fi
+
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "release=${release}" >> "$GITHUB_OUTPUT"
           echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
           echo "is_release=${is_release}" >> "$GITHUB_OUTPUT"
+          echo "operation=${operation}" >> "$GITHUB_OUTPUT"
+          echo "rollback_binary_sha256=${rollback_binary_sha256}" >> "$GITHUB_OUTPUT"
+          echo "rollback_image_sha256=${rollback_image_sha256}" >> "$GITHUB_OUTPUT"
+      - name: Install Rust
+        if: steps.release-meta.outputs.operation != 'rollback'
+        run: |
+          toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2 }' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal
+      - name: Install dependencies
+        if: steps.release-meta.outputs.operation != 'rollback'
+        run: apt-get update && apt-get install -y libpq-dev
       - name: Cache
+        if: steps.release-meta.outputs.operation != 'rollback'
         uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: "true"
@@ -76,9 +149,10 @@ jobs:
           shared-key: "cargo-release"
           save-if: ${{ steps.release-meta.outputs.is_release != 'true' }}
       - name: Build
+        if: steps.release-meta.outputs.operation != 'rollback'
         run: cargo build --release
       - name: Install sentry-cli
-        if: steps.release-meta.outputs.is_release == 'true'
+        if: steps.release-meta.outputs.is_release == 'true' && steps.release-meta.outputs.operation != 'rollback'
         env:
           SENTRY_CLI_URL: https://github.com/getsentry/sentry-cli/releases/download/3.4.0/sentry-cli-Linux-aarch64
           SENTRY_CLI_SHA256: 1273fe22639e394e0c8d2bd097da13b25139e75e977c5ce44c6f54130664ea45
@@ -87,7 +161,7 @@ jobs:
           echo "$SENTRY_CLI_SHA256  /usr/local/bin/sentry-cli" | sha256sum --check --strict
           chmod +x /usr/local/bin/sentry-cli
       - name: Create Sentry release
-        if: steps.release-meta.outputs.is_release == 'true'
+        if: steps.release-meta.outputs.is_release == 'true' && steps.release-meta.outputs.operation != 'rollback'
         id: sentry-release
         continue-on-error: true
         env:
@@ -103,7 +177,7 @@ jobs:
         if: steps.sentry-release.outcome == 'failure'
         run: echo "::warning::Sentry release creation failed — commit tracking and release resolution may be incomplete"
       - name: Upload debug symbols to Sentry
-        if: steps.release-meta.outputs.is_release == 'true'
+        if: steps.release-meta.outputs.is_release == 'true' && steps.release-meta.outputs.operation != 'rollback'
         id: sentry-upload
         continue-on-error: true
         run: sentry-cli debug-files upload --include-sources target/release/
@@ -115,13 +189,13 @@ jobs:
         if: steps.sentry-upload.outcome == 'failure'
         run: echo "::warning::Sentry debug symbol upload failed — stack traces may not be symbolicated"
       - name: Strip binary for deployment
-        if: steps.release-meta.outputs.is_release == 'true'
+        if: steps.release-meta.outputs.is_release == 'true' && steps.release-meta.outputs.operation != 'rollback'
         run: strip target/release/annie-mei
       - name: Prepare artifact
-        if: steps.release-meta.outputs.is_release == 'true'
+        if: steps.release-meta.outputs.is_release == 'true' && steps.release-meta.outputs.operation != 'rollback'
         run: cp target/release/annie-mei ./annie-mei
       - name: Upload artifact
-        if: steps.release-meta.outputs.is_release == 'true'
+        if: steps.release-meta.outputs.is_release == 'true' && steps.release-meta.outputs.operation != 'rollback'
         uses: actions/upload-artifact@v7
         with:
           name: annie-mei-arm64
@@ -129,7 +203,7 @@ jobs:
             annie-mei
             mei.jpg
       - name: Release
-        if: steps.release-meta.outputs.is_release == 'true'
+        if: steps.release-meta.outputs.is_release == 'true' && steps.release-meta.outputs.operation != 'rollback'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.release-meta.outputs.tag_name }}
@@ -153,11 +227,31 @@ jobs:
       TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
     steps:
       - name: Download artifact
+        if: needs.build.outputs.operation != 'rollback'
         # upload-artifact latest is v7 while download-artifact latest is v8;
         # download-artifact@v8 supports artifacts created by upload-artifact@v7.
         uses: actions/download-artifact@v8
         with:
           name: annie-mei-arm64
+      - name: Download and verify rollback release assets
+        if: needs.build.outputs.operation == 'rollback'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag_name }}
+          ROLLBACK_BINARY_SHA256: ${{ needs.build.outputs.rollback_binary_sha256 }}
+          ROLLBACK_IMAGE_SHA256: ${{ needs.build.outputs.rollback_image_sha256 }}
+        run: |
+          set -euo pipefail
+          rm -f ./annie-mei ./mei.jpg
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "annie-mei" \
+            --pattern "mei.jpg" \
+            --dir .
+          printf '%s  annie-mei\n%s  mei.jpg\n' \
+            "$ROLLBACK_BINARY_SHA256" "$ROLLBACK_IMAGE_SHA256" | sha256sum --check --strict
+          chmod +x ./annie-mei
       - name: Install cloudflared
         run: |
           curl -fsSL -o cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb

@@ -20,6 +20,8 @@ jobs:
         uses: actions/checkout@v7
       - name: Test release preflight
         run: python3 .agents/skills/create-release/scripts/test_preflight.py -v
+      - name: Test launch monitor
+        run: python3 .agents/skills/create-release/scripts/test_launch_monitor.py -v
       - name: Test deploy readiness workflow
         run: scripts/test-deploy-readiness.sh
       - name: Install Rust

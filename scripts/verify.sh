@@ -3,6 +3,7 @@
 set -euo pipefail
 
 python3 .agents/skills/create-release/scripts/test_preflight.py -v
+python3 .agents/skills/create-release/scripts/test_launch_monitor.py -v
 scripts/test-deploy-readiness.sh
 cargo fmt --check
 cargo test --all-features
