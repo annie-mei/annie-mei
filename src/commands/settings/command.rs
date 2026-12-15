@@ -1127,4 +1127,159 @@ mod tests {
         assert!(settings_write_error_message(user_disabled).contains("user setting"));
         assert!(settings_write_error_message(guild_opted_out).contains("server setting"));
     }
+
+    #[test]
+    fn parses_user_scoped_set_component_ids() {
+        assert_eq!(
+            parse_settings_component_id(&settings_set_custom_id(
+                SettingScope::User,
+                SettingKey::TitleDisplay
+            )),
+            Some(SettingsComponentId::Set(
+                SettingScope::User,
+                SettingKey::TitleDisplay
+            ))
+        );
+        assert_eq!(
+            parse_settings_component_id(&settings_set_custom_id(
+                SettingScope::User,
+                SettingKey::AnalyticsPrivacy
+            )),
+            Some(SettingsComponentId::Set(
+                SettingScope::User,
+                SettingKey::AnalyticsPrivacy
+            ))
+        );
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn setting_key_strategy() -> impl Strategy<Value = SettingKey> {
+            prop_oneof![
+                Just(SettingKey::TitleDisplay),
+                Just(SettingKey::AnalyticsPrivacy),
+                Just(SettingKey::GuildScores),
+            ]
+        }
+
+        fn setting_scope_strategy() -> impl Strategy<Value = SettingScope> {
+            prop_oneof![Just(SettingScope::User), Just(SettingScope::Guild)]
+        }
+
+        fn raw_value_strategy() -> impl Strategy<Value = String> {
+            prop_oneof![
+                Just("matched".to_string()),
+                Just("romaji".to_string()),
+                Just("english".to_string()),
+                Just("native".to_string()),
+                Just("standard".to_string()),
+                Just("opted_out".to_string()),
+                Just("enabled".to_string()),
+                Just("disabled".to_string()),
+                Just("invalid".to_string()),
+                "[a-zA-Z0-9_ :-]{0,20}",
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 192,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn settings_component_ids_round_trip_and_match_prefix(
+                scope in setting_scope_strategy(),
+                key in setting_key_strategy()
+            ) {
+                let overview_id = settings_overview_custom_id();
+                prop_assert!(is_settings_component(&overview_id));
+                prop_assert_eq!(
+                    parse_settings_component_id(&overview_id),
+                    Some(SettingsComponentId::Overview)
+                );
+
+                let category_id = settings_category_custom_id(key);
+                prop_assert!(is_settings_component(&category_id));
+                prop_assert_eq!(
+                    parse_settings_component_id(&category_id),
+                    Some(SettingsComponentId::Category(key))
+                );
+
+                let set_id = settings_set_custom_id(scope, key);
+                prop_assert!(is_settings_component(&set_id));
+                prop_assert_eq!(
+                    parse_settings_component_id(&set_id),
+                    Some(SettingsComponentId::Set(scope, key))
+                );
+            }
+
+            #[test]
+            fn arbitrary_component_ids_never_parse_without_settings_prefix(
+                custom_id in "[a-z0-9:_-]{0,40}"
+            ) {
+                if parse_settings_component_id(&custom_id).is_some() {
+                    prop_assert!(is_settings_component(&custom_id));
+                }
+            }
+
+            #[test]
+            fn guild_writes_and_selects_enforce_server_and_permission_boundaries(
+                scope in setting_scope_strategy(),
+                key in setting_key_strategy(),
+                raw_value in raw_value_strategy(),
+                guild_available in any::<bool>(),
+                can_manage_guild in any::<bool>()
+            ) {
+                let result = plan_settings_write(
+                    scope,
+                    key,
+                    &raw_value,
+                    guild_available,
+                    can_manage_guild,
+                );
+
+                match result {
+                    Ok(SettingsWritePlan::User(value)) => {
+                        prop_assert_eq!(scope, SettingScope::User);
+                        prop_assert_eq!(value.key(), key);
+                        prop_assert_ne!(
+                            value,
+                            SettingValue::GuildScores(GuildScoresPreference::Disabled)
+                        );
+                    }
+                    Ok(SettingsWritePlan::Guild(value)) => {
+                        prop_assert_eq!(scope, SettingScope::Guild);
+                        prop_assert!(guild_available);
+                        prop_assert!(can_manage_guild);
+                        prop_assert_ne!(key, SettingKey::AnalyticsPrivacy);
+                        prop_assert_eq!(value.key(), key);
+                        prop_assert_ne!(
+                            value,
+                            SettingValue::GuildScores(GuildScoresPreference::OptedOut)
+                        );
+                    }
+                    Err(SettingsWriteError::MissingGuild) => {
+                        prop_assert_eq!(scope, SettingScope::Guild);
+                        prop_assert!(!guild_available);
+                    }
+                    Err(SettingsWriteError::MissingManageGuild) => {
+                        prop_assert_eq!(scope, SettingScope::Guild);
+                        prop_assert!(guild_available);
+                        prop_assert!(!can_manage_guild);
+                    }
+                    Err(SettingsWriteError::InvalidValue(_)) => {}
+                }
+
+                let select_shown = guild_select_available(key, guild_available, can_manage_guild);
+                prop_assert_eq!(
+                    select_shown,
+                    guild_available && can_manage_guild && key != SettingKey::AnalyticsPrivacy
+                );
+            }
+        }
+    }
 }

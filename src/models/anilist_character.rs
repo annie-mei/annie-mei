@@ -626,4 +626,99 @@ mod tests {
         assert_eq!(value["url"], "https://anilist.co/character/40");
         assert_eq!(value["thumbnail"]["url"], "https://example.com/medium.jpg");
     }
+
+    #[test]
+    fn transform_description_truncates_multibyte_unicode_at_exact_char_limit() {
+        let exact = "あ".repeat(DISCORD_EMBED_DESCRIPTION_LIMIT);
+        let mut exact_char = sample_character();
+        exact_char.description = Some(exact.clone());
+        let exact_out = exact_char.transform_description(true);
+        assert_eq!(exact_out, exact);
+        assert_eq!(exact_out.chars().count(), DISCORD_EMBED_DESCRIPTION_LIMIT);
+
+        let over = "あ".repeat(DISCORD_EMBED_DESCRIPTION_LIMIT + 10);
+        let mut over_char = sample_character();
+        over_char.description = Some(over);
+        let over_out = over_char.transform_description(true);
+        assert_eq!(over_out.chars().count(), DISCORD_EMBED_DESCRIPTION_LIMIT);
+        assert!(over_out.ends_with(DESCRIPTION_ELLIPSIS));
+        assert!(over_out.starts_with("あああ"));
+    }
+
+    #[test]
+    fn transform_description_strips_nested_spoiler_and_preserves_trailing_text() {
+        let mut character = sample_character();
+        character.description = Some(
+            "Before <span class='markdown_spoiler'>outer <span>inner</span> tail</span> After"
+                .to_string(),
+        );
+
+        let disallowed = character.transform_description(false);
+        assert!(disallowed.contains("Before"));
+        assert!(disallowed.contains("After"));
+        assert!(!disallowed.contains("outer"));
+        assert!(!disallowed.contains("inner"));
+        assert!(!disallowed.contains("tail"));
+    }
+
+    #[test]
+    fn transform_description_preserves_plain_markdown_spoiler_token_without_span() {
+        let mut character = sample_character();
+        character.description = Some("Prefix markdown_spoiler suffix".to_string());
+
+        let disallowed = character.transform_description(false);
+        let allowed = character.transform_description(true);
+        assert_eq!(disallowed, allowed);
+        assert!(disallowed.starts_with("Prefix "));
+        assert!(disallowed.ends_with(" suffix"));
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn unicode_bio_strategy() -> impl Strategy<Value = String> {
+            const ATOMS: &[&str] = &[
+                "a",
+                "Z",
+                " ",
+                "あ",
+                "漢",
+                "é",
+                "🌸",
+                "🌟",
+                "の",
+                "<span>ok</span>",
+                "<span class='markdown_spoiler'>SECRET_TOKEN</span>",
+                "<span class='markdown_spoiler'><span>SECRET_TOKEN</span></span>",
+            ];
+            proptest::collection::vec(proptest::sample::select(ATOMS), 0..40)
+                .prop_map(|parts| parts.concat())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 192,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn transform_description_enforces_discord_limit_and_hides_spoilers(
+                body in unicode_bio_strategy(),
+                repeat_count in 0usize..3,
+                allow_spoilers in any::<bool>()
+            ) {
+                let mut character = sample_character();
+                let filler = "あ".repeat(repeat_count * 2200);
+                character.description = Some(format!("{body}{filler}"));
+
+                let rendered = character.transform_description(allow_spoilers);
+                prop_assert!(rendered.chars().count() <= DISCORD_EMBED_DESCRIPTION_LIMIT);
+                if !allow_spoilers {
+                    prop_assert!(!rendered.contains("SECRET_TOKEN"));
+                }
+            }
+        }
+    }
 }
