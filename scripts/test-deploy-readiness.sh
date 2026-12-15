@@ -501,7 +501,7 @@ printf '[package]\nname = "annie-mei"\nversion = "3.11.1"\n' > "$meta_dir/Cargo.
 git -C "$meta_dir" add Cargo.toml
 git -C "$meta_dir" commit --quiet -m "release v3.11.1"
 kg_sha="$(git -C "$meta_dir" rev-parse HEAD)"
-git -C "$meta_dir" tag v3.11.1 "$kg_sha"
+git -C "$meta_dir" -c tag.gpgSign=false tag v3.11.1 "$kg_sha"
 bin_hash="1111111111111111111111111111111111111111111111111111111111111111"
 img_hash="2222222222222222222222222222222222222222222222222222222222222222"
 
