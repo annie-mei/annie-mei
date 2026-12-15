@@ -89,11 +89,14 @@ shift
 
 case "$cmd" in
   stop)
+    if [[ "${MOCK_STOP_FAIL:-false}" == true && -f annie-mei.backup && ! -d annie-mei.new ]]; then
+      exit 1
+    fi
     printf 'stopped\n' > "$MOCK_STATE_DIR/running"
     ;;
   start)
-    if [[ "${MOCK_START_FAIL:-false}" == true ]]; then
-      exit 1
+    if [[ "${MOCK_START_DELAY:-0}" != 0 && -f annie-mei.backup ]]; then
+      /bin/sleep "$MOCK_START_DELAY"
     fi
     printf 'running\n' > "$MOCK_STATE_DIR/running"
     if [[ -n "${MOCK_NEW_INVOCATION_ID:-}" ]]; then
@@ -406,5 +409,44 @@ status=$(run_case "$c10" \
 test "$status" -ne 0
 assert_rolled_back "$c10"
 assert_contains "$c10/stdout.log" "Service stopped being active after logging readiness"
+
+# A replacement process can already be active when the final check runs.
+c11=$(setup_case "restart-after-ready")
+cp "$c10/state/journal_inv-new-010.log" "$c11/state/journal_inv-new-011a.log"
+status=$(run_case "$c11" MOCK_STATES="active,active" \
+  MOCK_INVOCATION_BY_POLL="inv-new-011a,inv-new-011b")
+test "$status" -ne 0
+assert_rolled_back "$c11"
+assert_contains "$c11/stdout.log" "invocation changed after readiness logs"
+
+c12=$(setup_case "blocked-start")
+status=$(run_case "$c12" DEPLOY_READINESS_TIMEOUT_SECS=1 MOCK_START_DELAY=3 MOCK_STATES=failed)
+test "$status" -ne 0
+assert_rolled_back "$c12"
+assert_contains "$c12/stdout.log" "systemctl start failed or timed out"
+test "$(cat "$c12/state/poll_count")" -eq 0
+
+c13=$(setup_case "candidate-stop-failed")
+status=$(run_case "$c13" MOCK_STATES=failed MOCK_STOP_FAIL=true)
+test "$status" -ne 0
+assert_contains "$c13/stdout.log" "could not stop candidate; backups retained"
+assert_contains "$c13/deploy/annie-mei.backup" "old-binary"
+assert_contains "$c13/deploy/annie-mei" "new-binary"
+
+# Staging cleanup can fail after replacement but before systemctl start.
+c14=$(setup_case "staging-cleanup-failed")
+cat > "$c14/bin/rm" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == "-rf annie-mei.new" ]]; then exit 1; fi
+exec /bin/rm "$@"
+EOF
+chmod +x "$c14/bin/rm"
+status=$(run_case "$c14" MOCK_STATES=failed)
+test "$status" -ne 0
+assert_contains "$c14/stdout.log" "unexpected error after stopping service"
+assert_contains "$c14/deploy/annie-mei" "old-binary"
+assert_contains "$c14/deploy/mei.jpg" "old-image"
+assert_contains "$c14/deploy/VERSION" "v3.2.0"
+assert_contains "$c14/state/running" "running"
 
 echo "All deploy readiness workflow tests passed"

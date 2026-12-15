@@ -142,6 +142,10 @@ jobs:
   deploy:
     name: Deploy to Oracle Cloud
     needs: build
+    # Staging and rollback files are shared by all release tags on the host.
+    concurrency:
+      group: annie-mei-oracle-deploy
+      cancel-in-progress: false
     runs-on: blacksmith-4vcpu-ubuntu-2404
     if: needs.build.outputs.is_release == 'true'
     env:
@@ -237,16 +241,22 @@ jobs:
             fi
 
             rollback() {
+              trap - ERR
               local reason=$1
               echo "Deployment failed (${reason}), rolling back"
-              sudo systemctl stop "$service_name" || true
-              if [[ "$has_binary_backup" == true && -f annie-mei.backup ]]; then
+              sudo systemctl stop "$service_name" || {
+                echo "Rollback blocked: could not stop candidate; backups retained"
+                exit 1
+              }
+              if [[ "$has_binary_backup" == true ]]; then
                 mv annie-mei.backup annie-mei
               fi
-              if [[ "$has_image_backup" == true && -f mei.jpg.backup ]]; then
+              if [[ "$has_image_backup" == true ]]; then
                 mv mei.jpg.backup mei.jpg
+              else
+                rm -f mei.jpg
               fi
-              if [[ "$has_version_backup" == true && -f VERSION.backup ]]; then
+              if [[ "$has_version_backup" == true ]]; then
                 mv VERSION.backup VERSION
               else
                 rm -f VERSION
@@ -260,23 +270,20 @@ jobs:
             }
 
             # Stop, replace, start
+            prev_invocation_id=$(sudo systemctl show -p InvocationID --value "$service_name")
             sudo systemctl stop "$service_name"
-            prev_invocation_id=$(sudo systemctl show -p InvocationID --value "$service_name" 2>/dev/null || true)
-            if ! mv annie-mei.new/annie-mei annie-mei; then
-              rollback "failed to install new binary"
-            fi
-            if ! cp annie-mei.new/mei.jpg mei.jpg; then
-              rollback "failed to install mei.jpg"
-            fi
+            trap 'rollback "unexpected error after stopping service at line $LINENO"' ERR
+            mv annie-mei.new/annie-mei annie-mei
+            cp annie-mei.new/mei.jpg mei.jpg
             rm -rf annie-mei.new
             printf '%s\t%s\n' "$release_tag" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > VERSION
-            if ! sudo systemctl start "$service_name"; then
-              rollback "systemctl start failed"
+            deadline=$((SECONDS + readiness_timeout))
+            if ! timeout "${readiness_timeout}s" sudo systemctl start "$service_name"; then
+              rollback "systemctl start failed or timed out"
             fi
 
             # Wait for systemd active state and bot readiness (migrations + Discord Ready)
             # scoped to this specific invocation before deleting rollback artifacts.
-            deadline=$((SECONDS + readiness_timeout))
             invocation_id=""
             migrations_ready=false
             discord_ready=false
@@ -326,6 +333,12 @@ jobs:
                         echo "Service stopped being active after logging readiness"
                         rollback "service no longer active after readiness logs"
                       fi
+                      if [[ "$(sudo systemctl show -p InvocationID --value "$service_name")" != "$invocation_id" ]]; then
+                        rollback "invocation changed after readiness logs"
+                      fi
+                      if (( SECONDS >= deadline )); then
+                        rollback "readiness timeout after ${readiness_timeout}s"
+                      fi
                       echo "Service ${service_name} is ready (active, migrations complete, Discord connected; invocation ${invocation_id})"
                       break
                     fi
@@ -352,6 +365,7 @@ jobs:
               fi
             done
 
+            trap - ERR
             rm -f annie-mei.backup VERSION.backup mei.jpg.backup
           EOF
       - name: Verify /healthz over Cloudflare
