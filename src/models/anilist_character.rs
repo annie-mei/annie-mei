@@ -677,6 +677,7 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
+        #[tracing::instrument]
         fn unicode_bio_strategy() -> impl Strategy<Value = String> {
             const ATOMS: &[&str] = &[
                 "a",

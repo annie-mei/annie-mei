@@ -304,6 +304,7 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
+        #[tracing::instrument(skip(input))]
         fn reference_kana_spaced_romaji(input: &str) -> String {
             let chars: Vec<char> = input.chars().collect();
             let mut segments: Vec<String> = Vec::default();
@@ -332,6 +333,7 @@ mod tests {
                 .join(" ")
         }
 
+        #[tracing::instrument]
         fn kana_title_strategy() -> impl Strategy<Value = String> {
             const ALPHABET: &[char] = &[
                 'あ', 'い', 'う', 'え', 'お', 'か', 'き', 'く', 'け', 'こ', 'さ', 'し', 'す', 'た',

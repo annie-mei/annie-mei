@@ -1156,6 +1156,7 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
+        #[tracing::instrument]
         fn setting_key_strategy() -> impl Strategy<Value = SettingKey> {
             prop_oneof![
                 Just(SettingKey::TitleDisplay),
@@ -1164,10 +1165,12 @@ mod tests {
             ]
         }
 
+        #[tracing::instrument]
         fn setting_scope_strategy() -> impl Strategy<Value = SettingScope> {
             prop_oneof![Just(SettingScope::User), Just(SettingScope::Guild)]
         }
 
+        #[tracing::instrument]
         fn raw_value_strategy() -> impl Strategy<Value = String> {
             prop_oneof![
                 Just("matched".to_string()),
@@ -1183,6 +1186,7 @@ mod tests {
             ]
         }
 
+        #[tracing::instrument]
         fn wrong_prefix_strategy() -> impl Strategy<Value = String> {
             prop_oneof![
                 Just("search".to_string()),
@@ -1193,6 +1197,7 @@ mod tests {
             ]
         }
 
+        #[tracing::instrument(skip(raw_value))]
         fn expected_settings_write(
             scope: SettingScope,
             key: SettingKey,
