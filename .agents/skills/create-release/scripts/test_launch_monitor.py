@@ -200,6 +200,30 @@ class LaunchMonitorTests(unittest.TestCase):
         self.assertEqual((code, mid["evaluation"]["verdict"]), (0, "observing_healthy"))
         code, end = self.cli("observe", payload=obs_sample("o2", observed_at="2026-12-15T20:35:00Z", window_start="2026-12-15T20:20:00Z", window_end="2026-12-15T20:35:00Z", traffic=6), now="2026-12-15T20:35:00Z")
         self.assertEqual((code, end["evaluation"]["verdict"], end["state_status"]), (0, "healthy", "healthy"))
+        self.assertEqual(end["evaluation"]["traffic_comparison"]["observed_events"], 12)
+
+    def test_cumulative_query_replaces_split_counts(self) -> None:
+        self.start_verified_launch()
+        start, mid, end = (f"2026-12-15T20:{m}:00Z" for m in ("05", "20", "35"))
+        for oid, until, count in [("half", mid, 5), ("full", end, 0), ("refresh", end, 10), ("tail", end, 5)]:
+            sample = obs_sample(oid, observed_at=until, window_start=mid if oid == "tail" else start,
+                                window_end=until, traffic=count)
+            _, report = self.cli("observe", payload=sample, now=until)
+            self.assertEqual(report["evaluation"]["traffic_comparison"]["observed_events"], 10 if oid == "tail" else count)
+        self.assertEqual(report["state_status"], "healthy")
+
+    def test_split_samples_use_total_errors_and_traffic(self) -> None:
+        for errors, first, last, issue in ((0, 0, 1, "Traffic collapse"), (2, 10, 1, "error spike")):
+            with self.subTest(issue=issue):
+                spec = predeploy()
+                spec["sentry_baseline"]["error_events"] = 48
+                self.start_verified_launch(init_payload=spec)
+                start, split, end = (f"2026-12-15T20:{m}:00Z" for m in ("05", "34", "35"))
+                for a, b, traffic in [(start, split, first), (split, end, last)]:
+                    sample = obs_sample(b, observed_at=b, window_start=a, window_end=b,
+                                        traffic=traffic, errors=errors)
+                    _, report = self.cli("observe", payload=sample, now=b)
+                self.assertIn(issue, str(report["evaluation"]["issues"]))
 
     def test_lone_point_sample_at_minute_30_and_missing_evidence_stay_unverified(self) -> None:
         # Reject upload-token read assumption, undated baseline, missing digest, and startup-only backup.
@@ -309,6 +333,11 @@ class LaunchMonitorTests(unittest.TestCase):
         self.cli("observe", payload=obs_sample("o2", observed_at="2026-12-15T20:30:00Z", window_start="2026-12-15T20:25:00Z", window_end="2026-12-15T20:30:00Z", release="annie-mei@3.12.1", errors=2, new_issues=1, attributable=True), now="2026-12-15T20:30:00Z")
         code, p2 = self.cli("plan-repair", payload={"tag": "v3.12.2", "commit": SHA_REP2, "data_compatibility": {"status": "compatible", "reason": "Still code-only"}}, now="2026-12-15T20:35:00Z")
         self.assertEqual((code, p2["repair_number"]), (0, 2))
+        pending = obs_sample("pending", observed_at="2026-12-15T20:36:00Z", window_start="2026-12-15T20:25:00Z",
+                             window_end="2026-12-15T20:36:00Z", release="annie-mei@3.12.1", attributable=True)
+        _, report = self.cli("observe", payload=pending, now=pending["observed_at"])
+        self.assertEqual(report["evaluation"]["recovery"]["repairs_attempted"], 1)
+        self.assertEqual(report["state_status"], "repair_required")
         code, d2 = self.cli("ingest-event", payload=wf_event("ev-rep2-fail", run_id=202, commit=SHA_REP2, ref="v3.12.2", conclusion="failure", deploy_job="failure", completed_at="2026-12-15T20:40:00Z"), now="2026-12-15T20:40:00Z")
         self.assertEqual((code, d2["recovery"]["decision"]), (0, "investigate_attribution"))
         code, confirmed = self.cli("observe", payload={"observation_id": "confirmed-failure", "attributable": True,

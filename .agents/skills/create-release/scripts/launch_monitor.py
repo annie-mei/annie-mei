@@ -230,15 +230,15 @@ def decide_recovery(state: dict[str, Any], dep: dict[str, Any], *, bot_down: boo
     return {**base, "decision": "repair", "repair_number": attempted + 1, "rollback_dispatch": rb["rollback_dispatch"] if safe else None, "reason": f"Attributable regression; plan gated repair #{attempted + 1}/{MAX_REPAIRS} with fresh data compatibility"}
 
 
-def merge_intervals(intervals: list[list[str]]) -> list[list[str]]:
-    pts = sorted((parse_ts(a), parse_ts(b)) for a, b in intervals)
-    out: list[tuple[datetime, datetime]] = []
-    for a, b in pts:
-        if not out or a > out[-1][1]:
-            out.append((a, b))
-        elif b > out[-1][1]:
-            out[-1] = (out[-1][0], b)
-    return [[fmt_ts(a), fmt_ts(b)] for a, b in out]
+def window_totals(dep: dict[str, Any], start: datetime) -> tuple[datetime, int, int]:
+    # A cumulative query replaces shorter prefixes. Never add overlapping counts.
+    end, errors, traffic = start, 0, 0
+    for window in sorted(reversed(dep["windows"]), key=lambda w: (parse_ts(w["start"]), -parse_ts(w["end"]).timestamp())):
+        if parse_ts(window["start"]) == end:
+            end = parse_ts(window["end"])
+            errors += window["errors"]
+            traffic += window["traffic"]
+    return end, errors, traffic
 
 
 def cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -303,9 +303,8 @@ def cmd_plan_repair(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     if not isinstance(tag, str) or not TAG_RE.fullmatch(tag) or not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
         raise MonitorError("Repair requires valid vX.Y.Z tag and 40-char commit SHA")
     fresh_rb = eval_rollback(state["predeploy"].get("known_good"), state["predeploy"].get("rollback_path"), spec.get("data_compatibility"))
-    state["current_rollback_readiness"] = fresh_rb
-    state["repairs_attempted"] = next_num
-    state["planned_deployments"].append({"role": "repair", "tag": tag, "commit": commit, "repair_number": next_num, "run_id": None})
+    state["planned_deployments"].append({"role": "repair", "tag": tag, "commit": commit, "repair_number": next_num,
+                                         "run_id": None, "rollback_readiness": fresh_rb})
     state["updated_at"] = fmt_ts(now)
     save_state(path, state)
     return {"action": "plan-repair", "disposition": "planned", "repair_number": next_num, "tag": tag, "commit": commit, "safe_to_rollback": fresh_rb["safe_to_rollback"], "rollback_blockers": fresh_rb["blockers"], "rollback_unknowns": fresh_rb["unknowns"]}, 0
@@ -385,6 +384,11 @@ def cmd_ingest_event(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 raise MonitorError(f"Unplanned deployment {tag}@{commit} (run {run_id}) rejected; register repairs via plan-repair")
             planned["run_id"] = run_id
             role, rep_num = planned["role"], planned["repair_number"]
+            if role == "repair":
+                if state["status"] != "repair_required":
+                    raise MonitorError("Repair no longer authorized for the active deployment")
+                state["repairs_attempted"] = rep_num
+                state["current_rollback_readiness"] = planned["rollback_readiness"]
         prev_key = state.get("active_deployment_key")
         if prev_key and prev_key in state["deployments"] and state["deployments"][prev_key]["status"] not in {"healthy", "rolled_back"}:
             state["deployments"][prev_key]["status"] = "superseded"
@@ -394,7 +398,7 @@ def cmd_ingest_event(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "deploy_job_conclusion": deploy_job, "sentry_release_step": ev.get("sentry_release_step", "unknown"),
             "sentry_symbols_step": ev.get("sentry_symbols_step", "unknown"), "started_at": fmt_ts(started_at),
             "completed_at": fmt_ts(completed_at) if completed_at else None, "observation_started_at": None,
-            "observation_deadline_at": None, "covered_intervals": [], "running_revision_verification": None,
+            "observation_deadline_at": None, "windows": [], "covered_intervals": [], "running_revision_verification": None,
             "smoke_evidence": None, "observations": [], "seen_observation_ids": [], "regression_locked": False,
             "events": [event_id], "status": "deploying",
         }
@@ -575,10 +579,10 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     if telemetry_ok:
         try:
             ws, we = parse_ts(sample.get("window_start"), "window_start"), parse_ts(sample.get("window_end"), "window_end")
-            if ws >= we or we > observed_at or ws < obs_start:
-                raise MonitorError("Observation query interval [window_start, window_end] must lie within [observation_started_at, observed_at]")
+            if ws >= we or we > min(observed_at, deadline) or ws < obs_start:
+                raise MonitorError("Observation query interval must stay within the elapsed launch window")
             sample_mins = (we - ws).total_seconds() / 60.0
-            cs, ce = ws, min(we, deadline)
+            cs, ce = ws, we
         except MonitorError as err:
             telemetry_ok = False
             missing.append(str(err))
@@ -595,12 +599,21 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         elif traffic == 0:
             missing.append("Zero observed traffic events; silence is unverified, not healthy")
         if is_uint(errs) and is_uint(new_iss) and is_uint(traffic) and ce > cs:
-            dep["covered_intervals"] = merge_intervals(dep["covered_intervals"] + [[fmt_ts(cs), fmt_ts(ce)]])
+            dep["windows"].append({"start": fmt_ts(cs), "end": fmt_ts(ce), "errors": errs, "traffic": traffic})
         if is_uint(crit) and crit > 0:
             issues.append(f"{crit} critical/fatal Sentry error(s) in {dep['sentry_release']}")
         if is_uint(new_iss) and new_iss > 0:
             issues.append(f"{new_iss} new Sentry issue(s) introduced in {dep['sentry_release']}")
-        if base_eval["status"] == "ready" and sample_mins > 0:
+        end, total_errors, total_traffic = window_totals(dep, obs_start)
+        dep["covered_intervals"] = [[fmt_ts(obs_start), fmt_ts(end)]] if end > obs_start else []
+        if end == deadline and total_traffic == 0 and traffic != 0:
+            missing.append("No traffic in the full launch window")
+        comparisons = [(sample_mins, errs, traffic)]
+        if end > obs_start and (cs, ce) != (obs_start, end):
+            comparisons.append(((end - obs_start).total_seconds() / 60, total_errors, total_traffic))
+        for sample_mins, errs, traffic in comparisons:
+            if base_eval["status"] != "ready":
+                break
             bm = baseline["window_minutes"]
             if is_uint(errs):
                 exp_e = baseline["error_events"] * (sample_mins / bm)
@@ -621,7 +634,7 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         (issues.extend(smk_chk["reasons"]) if smk_chk and smk_chk["status"] == "failed" else missing.append("Affected command smoke tests are unverified"))
 
     window_done = observed_at >= deadline
-    full_cov = any(parse_ts(a) <= obs_start and parse_ts(b) >= deadline for a, b in merge_intervals(dep["covered_intervals"]))
+    full_cov = dep["covered_intervals"] == [[fmt_ts(obs_start), fmt_ts(deadline)]]
     if window_done and not full_cov:
         missing.append("Sentry samples do not cover the full 30-minute observation window without gaps")
 
