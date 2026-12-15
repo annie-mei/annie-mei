@@ -29,20 +29,36 @@ if ! command -v timeout >/dev/null; then
 fi
 
 extracted_script="$temp_dir/restart-service.sh"
+metadata_script="$temp_dir/release-meta.sh"
 
-# Extract the exact remote bash script from the "Restart service" step and verify
-# the follow-up auth /healthz step is preserved immediately after it.
-python3 - "$workflow_file" "$extracted_script" <<'PY'
+# Extract the exact remote bash script from the "Restart service" step, the
+# "Determine release metadata" step, and verify rollback download + /healthz steps.
+python3 - "$workflow_file" "$extracted_script" "$metadata_script" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 workflow_path = Path(sys.argv[1])
 out_path = Path(sys.argv[2])
+meta_out_path = Path(sys.argv[3])
 text = workflow_path.read_text()
 
+meta_match = re.search(
+    r"- name: Determine release metadata\n.*?run: \|\n(.*?)\n[ ]*- name: Install Rust\n",
+    text,
+    re.DOTALL,
+)
+assert meta_match, "Could not find Determine release metadata step in build-release.yml"
+
+rollback_download_match = re.search(
+    r"- name: Download rollback release assets\n.*?if: needs\.build\.outputs\.operation == 'rollback'.*?gh release download \"\$RELEASE_TAG\"",
+    text,
+    re.DOTALL,
+)
+assert rollback_download_match, "Download rollback release assets step missing in build-release.yml"
+
 restart_match = re.search(
-    r"- name: Restart service\n.*?ssh oci-via-cloudflare bash -s -- \"\$RELEASE_TAG\" <<'EOF'\n(.*?)\n[ ]*EOF\n",
+    r"- name: Restart service\n.*?ssh oci-via-cloudflare bash -s -- \"\$RELEASE_TAG\" \"\$DEPLOY_OPERATION\" \"\$DEPLOY_PRESERVE_RECOVERY\" <<'EOF'\n(.*?)\n[ ]*EOF\n",
     text,
     re.DOTALL,
 )
@@ -55,14 +71,18 @@ healthz_match = re.search(
 )
 assert healthz_match, "Verify /healthz over Cloudflare step missing after Restart service"
 
-lines = restart_match.group(1).splitlines()
-non_empty = [line for line in lines if line.strip()]
-indent = min(len(line) - len(line.lstrip(" ")) for line in non_empty)
-dedented = "\n".join(line[indent:] if len(line) >= indent else "" for line in lines) + "\n"
-out_path.write_text(dedented)
+def dedent_block(block: str) -> str:
+    lines = block.splitlines()
+    non_empty = [line for line in lines if line.strip()]
+    indent = min(len(line) - len(line.lstrip(" ")) for line in non_empty)
+    return "\n".join(line[indent:] if len(line) >= indent else "" for line in lines) + "\n"
+
+out_path.write_text(dedent_block(restart_match.group(1)))
+meta_out_path.write_text(dedent_block(meta_match.group(1)))
 PY
 
 bash -n "$extracted_script"
+bash -n "$metadata_script"
 
 setup_case() {
   local name=$1
@@ -225,7 +245,7 @@ run_case() {
     export MOCK_STATE_DIR="$case_dir/state"
     export MOCK_CALL_LOG="$case_dir/calls.log"
     export "$@"
-    bash "$extracted_script" "v3.3.0"
+    bash "$extracted_script" "${MOCK_RELEASE_TAG:-v3.3.0}" "${MOCK_DEPLOY_OPERATION:-deploy}" "${MOCK_PRESERVE_RECOVERY:-false}"
   ) > "$case_dir/stdout.log" 2>&1
   local status=$?
   set -e
@@ -295,6 +315,13 @@ assert_contains "$c1/stdout.log" "Service is activating; waiting for active stat
 assert_contains "$c1/stdout.log" "Database migrations confirmed for invocation inv-new-001"
 assert_contains "$c1/stdout.log" "Discord Ready confirmed for invocation inv-new-001"
 assert_contains "$c1/stdout.log" "Service annie-mei is ready"
+assert_contains "$c1/stdout.log" "Retained durable recovery snapshot"
+assert_contains "$c1/stdout.log" "Running revision marker: v3.3.0"
+grep -Fq "old-binary" "$c1/deploy/recovery/last-known-good/annie-mei"
+grep -Fq "v3.2.0" "$c1/deploy/recovery/last-known-good/VERSION"
+grep -Fq "old-image" "$c1/deploy/recovery/last-known-good/mei.jpg"
+(cd "$c1/deploy/recovery/last-known-good" && sha256sum --check --strict SHA256SUMS >/dev/null)
+assert_contains "$c1/deploy/recovery/last-known-good/METADATA" "replaced_by=v3.3.0"
 
 # 2. Immediate failure: activating -> failed rolls back immediately without sleeping for timeout
 c2=$(setup_case "immediate-failed-rollback")
@@ -470,5 +497,103 @@ assert_contains "$c14/deploy/annie-mei" "old-binary"
 assert_contains "$c14/deploy/mei.jpg" "old-image"
 assert_contains "$c14/deploy/VERSION" "v3.2.0"
 assert_contains "$c14/state/running" "running"
+
+# 15. Bounded repair deploy with preserve_recovery=true retains the original pre-incident known-good snapshot
+c15=$(setup_case "repair-preserves-recovery-snapshot")
+mkdir -p "$c15/deploy/recovery/last-known-good"
+printf '#!/usr/bin/env bash\necho known-good-v3.1.0\n' > "$c15/deploy/recovery/last-known-good/annie-mei"
+chmod +x "$c15/deploy/recovery/last-known-good/annie-mei"
+printf 'v3.1.0\t2025-12-01T00:00:00Z\n' > "$c15/deploy/recovery/last-known-good/VERSION"
+printf 'known-good-image\n' > "$c15/deploy/recovery/last-known-good/mei.jpg"
+cat > "$c15/state/journal_inv-repair-001.log" <<'EOF'
+2026-12-15T17:10:02Z INFO annie_mei::utils::database: Database migrations completed
+2026-12-15T17:10:05Z INFO annie_mei: Annie Mei is connected!
+EOF
+status=$(run_case "$c15" \
+  MOCK_RELEASE_TAG="v3.3.1" \
+  MOCK_DEPLOY_OPERATION="deploy" \
+  MOCK_PRESERVE_RECOVERY="true" \
+  DEPLOY_READINESS_TIMEOUT_SECS=10 \
+  DEPLOY_READINESS_POLL_SECS=1 \
+  MOCK_STATES="active" \
+  MOCK_NEW_INVOCATION_ID="inv-repair-001")
+test "$status" -eq 0
+grep -Fq "new-binary" "$c15/deploy/annie-mei"
+grep -Fq "v3.3.1" "$c15/deploy/VERSION"
+grep -Fq "known-good-v3.1.0" "$c15/deploy/recovery/last-known-good/annie-mei"
+grep -Fq "v3.1.0" "$c15/deploy/recovery/last-known-good/VERSION"
+assert_contains "$c15/stdout.log" "Preserved existing durable recovery snapshot"
+
+# 16. Rollback deploy restores known-good release assets and keeps recovery snapshot intact
+c16=$(setup_case "rollback-deploy-restores-known-good")
+mkdir -p "$c16/deploy/recovery/last-known-good"
+printf '#!/usr/bin/env bash\necho known-good-v3.2.0\n' > "$c16/deploy/recovery/last-known-good/annie-mei"
+printf 'v3.2.0\t2026-01-01T00:00:00Z\n' > "$c16/deploy/recovery/last-known-good/VERSION"
+printf '#!/usr/bin/env bash\necho broken-v3.3.0\n' > "$c16/deploy/annie-mei"
+printf 'v3.3.0\t2026-12-15T17:00:00Z\n' > "$c16/deploy/VERSION"
+printf '#!/usr/bin/env bash\necho known-good-v3.2.0\n' > "$c16/deploy/annie-mei.new/annie-mei"
+chmod +x "$c16/deploy/annie-mei.new/annie-mei"
+cat > "$c16/state/journal_inv-rollback-001.log" <<'EOF'
+2026-12-15T17:20:02Z INFO annie_mei::utils::database: Database migrations completed
+2026-12-15T17:20:05Z INFO annie_mei: Annie Mei is connected!
+EOF
+status=$(run_case "$c16" \
+  MOCK_RELEASE_TAG="v3.2.0" \
+  MOCK_DEPLOY_OPERATION="rollback" \
+  MOCK_PRESERVE_RECOVERY="true" \
+  DEPLOY_READINESS_TIMEOUT_SECS=10 \
+  DEPLOY_READINESS_POLL_SECS=1 \
+  MOCK_STATES="active" \
+  MOCK_NEW_INVOCATION_ID="inv-rollback-001")
+test "$status" -eq 0
+grep -Fq "known-good-v3.2.0" "$c16/deploy/annie-mei"
+grep -Fq "v3.2.0" "$c16/deploy/VERSION"
+grep -Fq "known-good-v3.2.0" "$c16/deploy/recovery/last-known-good/annie-mei"
+assert_contains "$c16/stdout.log" "Preserved existing durable recovery snapshot"
+assert_contains "$c16/stdout.log" "Running revision marker: v3.2.0"
+
+# 17. Workflow metadata step: push to main is cache build; rollback requires vX.Y.Z tag; repair preserves recovery
+meta_dir="$temp_dir/meta"
+mkdir -p "$meta_dir"
+printf '[package]\nname = "annie-mei"\nversion = "3.11.1"\n' > "$meta_dir/Cargo.toml"
+
+run_meta() {
+  local out_file="$meta_dir/out"
+  : > "$out_file"
+  set +e
+  (
+    cd "$meta_dir"
+    export GITHUB_OUTPUT="$out_file"
+    export "$@"
+    bash "$metadata_script"
+  ) > "$meta_dir/stdout.log" 2>&1
+  local status=$?
+  set -e
+  printf '%s\n' "$status"
+}
+
+status=$(run_meta EVENT_NAME="push" INPUT_REF="main" INPUT_OPERATION="" INPUT_PRESERVE_RECOVERY="")
+test "$status" -eq 0
+assert_contains "$meta_dir/out" "is_release=false"
+assert_contains "$meta_dir/out" "operation=deploy"
+assert_contains "$meta_dir/out" "preserve_recovery=false"
+
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="deploy" INPUT_PRESERVE_RECOVERY="true")
+test "$status" -eq 0
+assert_contains "$meta_dir/out" "is_release=true"
+assert_contains "$meta_dir/out" "tag_name=v3.11.1"
+assert_contains "$meta_dir/out" "operation=deploy"
+assert_contains "$meta_dir/out" "preserve_recovery=true"
+
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback" INPUT_PRESERVE_RECOVERY="false")
+test "$status" -eq 0
+assert_contains "$meta_dir/out" "is_release=true"
+assert_contains "$meta_dir/out" "operation=rollback"
+assert_contains "$meta_dir/out" "preserve_recovery=true"
+assert_contains "$meta_dir/out" "artifact_source=github-release"
+
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="main" INPUT_OPERATION="rollback" INPUT_PRESERVE_RECOVERY="false")
+test "$status" -ne 0
+assert_contains "$meta_dir/stdout.log" "Rollback requires an explicit vX.Y.Z tag ref"
 
 echo "All deploy readiness workflow tests passed"
