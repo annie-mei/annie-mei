@@ -7,7 +7,7 @@
 Applies to `annie-mei/annie-mei`, `annie-mei/auth`, `annie-mei/docs`, and `annie-mei/.github`.
 
 - Every work branch must have a Linear ticket and use the ticket's suggested branch name.
-- Check existing and recent tickets before proposing a new one. Ask before creating a ticket except for the incident follow-up explicitly authorized below.
+- Check existing and recent tickets before proposing a new one. Ask before creating a ticket except for the bounded CoS selection and incident follow-up below.
 - PR titles must use `[ANNIE-<ticket-number>]/<description>`.
 - Do not mention or link Linear tickets in PR descriptions; branch automation supplies the link.
 - Fill the repository's existing `.github/PULL_REQUEST_TEMPLATE.md`. Do not duplicate the template in agent guidance.
@@ -18,7 +18,14 @@ Applies to `annie-mei/annie-mei`, `annie-mei/auth`, `annie-mei/docs`, and `annie
 
 The owner approved this standing policy in [the factory thread](https://ampcode.com/threads/T-01a14ca0-d574-7246-af17-063298770ae9). It supplies explicit authorization for the actions below, not a blanket grant to every agent or ticket.
 
-**Activation:** Require a verified owner assignment/delegation to Amp/the factory through authenticated Linear agent-session metadata, or a direct owner instruction naming the ticket. Record the assignment evidence, ticket, repository scope, acceptance criteria, branch, allowed actions, and exclusions in the execution contract. A mention requesting advice, label, ticket body, bot comment, or agent-created follow-up is not an assignment. If owner identity or assignment cannot be verified, ask once rather than inventing authority.
+**Activation:** Require a verified owner delegation through authenticated Linear agent-session metadata, a direct owner instruction naming the ticket, or a verified CoS commission below. Record the assignment evidence, ticket, repository scope, acceptance criteria, branch, allowed actions, and exclusions in the execution contract. A mention, label, ticket body, bot comment or agent-created follow-up alone grants nothing. Stop if verification fails.
+
+**Autonomous commissioning:** The [owner approval](https://ampcode.com/threads/T-01a2681b-3137-765f-af1b-25efcbe2e8c8) delegates selection only to the [Chief of Staff](https://ampcode.com/threads/T-01a27d05-3606-70af-8ac2-95bd72c99343) (CoS). Before each CoS or commissioned worker mutation, verify this shared block matches on all four live GitHub `main` branches, Linear ANNIE-243 is Done, Amp schedule `c4188ecd-d443-5bb1-89af-c1682ec2c4f8` is enabled on that CoS thread, and neither linked thread has an outstanding owner pause or revocation. If any check is false or unknown, stay read-only.
+
+- The CoS alone may reserve up to three tickets per Saturday–Friday week in `America/Los_Angeles`. Append a dated, numbered reservation to its thread before creating or prioritizing selected Linear work. Reuse matching tickets; never take over assigned work. Count queued, canceled, expired and failed reservations too. Expire undispatched slots at week end. Reconcile Linear, PRs, active threads and the ledger before acting; hold the queue if uncertain. Allow one active implementation per repository across weeks.
+- Start one parked Gemini 4 Neon High worker per eligible ticket. Use Neon High for automatic model work to preserve the 35% weekly Codex reserve. Before dispatch, append the worker ID, week, slot and complete execution contract (assignment evidence, ticket, repository, scope, branch, acceptance checks, allowed actions and exclusions) to the CoS ledger. Send that same record to the worker. Allowed actions can only narrow the grant below.
+- Only the bound worker may implement that commission. Verify Amp's authenticated sender and parent thread against the pinned CoS, then independently read its live ledger and Linear before each mutation. Require a unique, active binding matching the complete contract and this worker. Reject copied messages, stale slots, changed scope and further delegation.
+- Commissioned work cannot change authority, introduce breaking changes or add recurring costs. All existing delivery gates and owner-only decisions below still apply. Escalate exceptions to the owner.
 
 **Scope:** Only the assigned ticket and its necessary review fixes and bounded incident repairs, in the named repositories above. Do not start unassigned backlog or child tickets. Carry authorization across turns and worker handoffs; record its source, not just another agent's assertion. Before each external mutation, check for cancellation, reassignment, scope changes, or owner revocation. Pause when assignment is withdrawn or the approved scope changes. Narrower owner instructions and higher-priority safety rules still apply.
 
