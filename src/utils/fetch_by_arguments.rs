@@ -62,12 +62,11 @@ fn kana_to_particle_spaced_romaji(input: &str) -> String {
         .join(" ")
 }
 
-#[instrument(name = "anilist.has_page_results", skip(response))]
-fn has_page_results(response: &str, array_field: &str) -> Option<bool> {
-    let value: serde_json::Value = match serde_json::from_str(response) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
+/// Parses an AniList GraphQL response when it is valid JSON without GraphQL
+/// errors. Returns `None` on invalid JSON or non-empty `errors`.
+#[instrument(name = "anilist.parse_error_free_response", skip(response))]
+fn parse_error_free_response(response: &str) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(response).ok()?;
 
     if value
         .get("errors")
@@ -77,6 +76,13 @@ fn has_page_results(response: &str, array_field: &str) -> Option<bool> {
         warn!("AniList response contains GraphQL errors");
         return None;
     }
+
+    Some(value)
+}
+
+#[instrument(name = "anilist.has_page_results", skip(response))]
+fn has_page_results(response: &str, array_field: &str) -> Option<bool> {
+    let value = parse_error_free_response(response)?;
 
     Some(
         value
@@ -95,13 +101,13 @@ fn has_page_results(response: &str, array_field: &str) -> Option<bool> {
 /// Returns `Some(true)` when media results exist, `Some(false)` when the
 /// response is valid but empty.
 #[instrument(name = "anilist.has_media_results", skip(response))]
-pub fn has_media_results(response: &str) -> Option<bool> {
+fn has_media_results(response: &str) -> Option<bool> {
     has_page_results(response, "media")
 }
 
 /// Checks whether an AniList Page response contains at least one character entry.
 #[instrument(name = "anilist.has_character_results", skip(response))]
-pub fn has_character_results(response: &str) -> Option<bool> {
+fn has_character_results(response: &str) -> Option<bool> {
     has_page_results(response, "characters")
 }
 
@@ -117,19 +123,9 @@ pub fn is_cacheable_media_search_response(
     response: &str,
     media_type: crate::models::media_type::MediaType,
 ) -> bool {
-    let value: serde_json::Value = match serde_json::from_str(response) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-
-    if value
-        .get("errors")
-        .and_then(|e| e.as_array())
-        .is_some_and(|a| !a.is_empty())
-    {
-        warn!("AniList response contains GraphQL errors");
+    let Some(value) = parse_error_free_response(response) else {
         return false;
-    }
+    };
 
     let expected_type = match media_type {
         crate::models::media_type::MediaType::Anime => "anime",

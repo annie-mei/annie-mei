@@ -73,7 +73,6 @@ async fn record_request(
     Json(body): Json<Value>,
 ) -> Response {
     let path = uri.path();
-    let query_text = body["query"].as_str().unwrap_or_default().to_string();
     state.requests.lock().await.push(Request {
         method: method.clone(),
         path: path.replace(TOKEN, "<token>"),
@@ -94,12 +93,11 @@ async fn record_request(
                     .graphql_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if call == 0 {
-                    let payload = if query_text.contains("characters(") {
-                        json!({ "data": { "Page": { "characters": [] } } })
-                    } else {
-                        json!({ "data": { "Page": { "media": [] } } })
-                    };
-                    return Json(payload).into_response();
+                    return Json(
+                        serde_json::from_str::<Value>(r#"{"data":{"Page":{"media":[]}}}"#)
+                            .expect("valid empty search fixture"),
+                    )
+                    .into_response();
                 }
                 return Json(
                     serde_json::from_str::<Value>(include_str!("fixtures/anilist/qa-anime.json"))
