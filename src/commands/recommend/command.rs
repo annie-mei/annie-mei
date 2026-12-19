@@ -17,7 +17,7 @@ use crate::{
     },
     utils::{
         channel::is_nsfw_channel,
-        fetch_by_arguments::{fetch_by_id, fetch_by_name},
+        fetch_by_arguments::{fetch_by_id, fetch_by_name, is_cacheable_media_search_response},
         formatter::{code, linker, remove_underscores_and_titlecase, titlecase},
         privacy::configure_sentry_scope,
         redis::{check_cache, try_to_cache_response},
@@ -266,6 +266,7 @@ async fn fetch_recommendation_media_by_search(
                 query,
                 search_term.to_string(),
                 cache_key,
+                media_type.clone(),
             )
             .await?
         }
@@ -276,6 +277,7 @@ async fn fetch_recommendation_media_by_search(
                 query,
                 search_term.to_string(),
                 cache_key,
+                media_type.clone(),
             )
             .await?
         }
@@ -294,14 +296,43 @@ async fn fetch_recommendation_media_by_search(
 #[instrument(
     name = "command.recommend.fetch_from_network_and_cache",
     skip(client, query, search_term),
-    fields(cache_key = %cache_key, lookup_len = search_term.len())
+    fields(cache_key = %cache_key, media_type = ?media_type, lookup_len = search_term.len())
 )]
 async fn fetch_recommendations_from_network_and_cache(
     client: &AniListClient,
     query: String,
     search_term: String,
     cache_key: String,
+    media_type: MediaType,
 ) -> Option<String> {
+    fetch_recommendations_from_network_and_cache_with_writer(
+        client,
+        query,
+        search_term,
+        cache_key,
+        media_type,
+        write_cached_recommendation_response_async,
+    )
+    .await
+}
+
+#[instrument(
+    name = "command.recommend.fetch_from_network_and_cache_with_writer",
+    skip(client, query, search_term, write_cache),
+    fields(cache_key = %cache_key, media_type = ?media_type, lookup_len = search_term.len())
+)]
+async fn fetch_recommendations_from_network_and_cache_with_writer<W, Fut>(
+    client: &AniListClient,
+    query: String,
+    search_term: String,
+    cache_key: String,
+    media_type: MediaType,
+    write_cache: W,
+) -> Option<String>
+where
+    W: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let response = match fetch_by_name(client, query, search_term).await {
         Ok(data) => data,
         Err(err) => {
@@ -310,17 +341,32 @@ async fn fetch_recommendations_from_network_and_cache(
         }
     };
 
+    if is_cacheable_media_search_response(&response, media_type) {
+        write_cache(cache_key, response.clone()).await;
+    } else {
+        info!(
+            cache_key = %cache_key,
+            "Skipping Redis cache write for empty or uncacheable AniList recommendation search response"
+        );
+    }
+
+    Some(response)
+}
+
+#[instrument(
+    name = "command.recommend.write_cache_async",
+    skip(cache_key, response),
+    fields(cache_key = %cache_key)
+)]
+async fn write_cached_recommendation_response_async(cache_key: String, response: String) {
     let cache_key_for_write = cache_key.clone();
-    let response_to_cache = response.clone();
     if let Err(err) = task::spawn_blocking(move || {
-        write_cached_recommendation_response(cache_key_for_write, response_to_cache)
+        write_cached_recommendation_response(cache_key_for_write, response)
     })
     .await
     {
         error!(error = %err, cache_key = %cache_key, "Failed to cache AniList recommendation response");
     }
-
-    Some(response)
 }
 
 #[instrument(name = "command.recommend.read_cache_blocking", skip(cache_key), fields(cache_key = %cache_key))]
@@ -697,5 +743,109 @@ mod tests {
         let value = serde_json::to_value(&embed).expect("embed serializes");
         assert_eq!(value["title"], "Recommendations for カウボーイビバップ");
         assert_eq!(value["fields"][0]["name"], "1. サムライチャンプルー");
+    }
+
+    #[instrument(name = "command.recommend.test.spawn_mock_anilist", skip(body))]
+    async fn spawn_mock_anilist(
+        body: &'static str,
+    ) -> (AniListClient, tokio::task::JoinHandle<()>) {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock AniList server");
+        let address = listener.local_addr().expect("read mock AniList address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .expect("accept mock AniList request");
+            let mut request_buf = [0_u8; 4096];
+            let _ = socket.read(&mut request_buf).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write mock AniList response");
+        });
+
+        let client = AniListClient::new(
+            format!("http://{address}/graphql")
+                .parse()
+                .expect("valid mock URL"),
+            std::time::Duration::from_secs(2),
+        )
+        .expect("create mock AniList client");
+
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn recommendation_search_caches_non_empty_response() {
+        let payload = r#"{"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}}}"#;
+        let (client, server) = spawn_mock_anilist(payload).await;
+        let writes: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writes_for_closure = std::sync::Arc::clone(&writes);
+
+        let result = fetch_recommendations_from_network_and_cache_with_writer(
+            &client,
+            fetch_recommendations_by_search("ANIME"),
+            "Cowboy Bebop".to_string(),
+            recommendation_cache_key(&MediaType::Anime, "Cowboy Bebop"),
+            MediaType::Anime,
+            move |key, response| async move {
+                writes_for_closure
+                    .lock()
+                    .expect("lock writes")
+                    .push((key, response));
+            },
+        )
+        .await;
+
+        server.await.expect("mock AniList task finishes");
+        assert_eq!(result.as_deref(), Some(payload));
+        assert_eq!(
+            *writes.lock().expect("lock writes"),
+            vec![(
+                "recommendation:Anime:Cowboy Bebop".to_string(),
+                payload.to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn recommendation_search_skips_caching_empty_response() {
+        let payload = r#"{"data":{"Page":{"media":[]}}}"#;
+        let (client, server) = spawn_mock_anilist(payload).await;
+        let writes: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writes_for_closure = std::sync::Arc::clone(&writes);
+
+        let result = fetch_recommendations_from_network_and_cache_with_writer(
+            &client,
+            fetch_recommendations_by_search("ANIME"),
+            "Cowboy Bebop".to_string(),
+            recommendation_cache_key(&MediaType::Anime, "Cowboy Bebop"),
+            MediaType::Anime,
+            move |key, response| async move {
+                writes_for_closure
+                    .lock()
+                    .expect("lock writes")
+                    .push((key, response));
+            },
+        )
+        .await;
+
+        server.await.expect("mock AniList task finishes");
+        assert_eq!(result.as_deref(), Some(payload));
+        assert!(writes.lock().expect("lock writes").is_empty());
     }
 }

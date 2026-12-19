@@ -43,6 +43,7 @@ const TOKEN: &str = "synthetic-qa-token";
 #[derive(Clone, Copy)]
 enum Upstream {
     Success,
+    EmptySearchThenSuccess,
     Unavailable,
     Timeout,
 }
@@ -58,6 +59,7 @@ struct Request {
 #[derive(Clone)]
 struct ServerState {
     requests: Arc<Mutex<Vec<Request>>>,
+    graphql_calls: Arc<std::sync::atomic::AtomicUsize>,
     upstream: Upstream,
 }
 
@@ -71,6 +73,7 @@ async fn record_request(
     Json(body): Json<Value>,
 ) -> Response {
     let path = uri.path();
+    let query_text = body["query"].as_str().unwrap_or_default().to_string();
     state.requests.lock().await.push(Request {
         method: method.clone(),
         path: path.replace(TOKEN, "<token>"),
@@ -80,6 +83,24 @@ async fn record_request(
     if method == Method::POST && path == "/graphql" {
         match state.upstream {
             Upstream::Success => {
+                return Json(
+                    serde_json::from_str::<Value>(include_str!("fixtures/anilist/qa-anime.json"))
+                        .expect("valid fixture"),
+                )
+                .into_response();
+            }
+            Upstream::EmptySearchThenSuccess => {
+                let call = state
+                    .graphql_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call == 0 {
+                    let payload = if query_text.contains("characters(") {
+                        json!({ "data": { "Page": { "characters": [] } } })
+                    } else {
+                        json!({ "data": { "Page": { "media": [] } } })
+                    };
+                    return Json(payload).into_response();
+                }
                 return Json(
                     serde_json::from_str::<Value>(include_str!("fixtures/anilist/qa-anime.json"))
                         .expect("valid fixture"),
@@ -160,6 +181,7 @@ impl Journey {
             .fallback(record_request)
             .with_state(ServerState {
                 requests: requests.clone(),
+                graphql_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 upstream,
             });
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -498,4 +520,63 @@ async fn studio_and_recommendations_use_the_local_anilist_endpoint() {
             .await;
         assert_eq!(content(&response), "I couldn't find that anime on AniList.");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable services; run scripts/qa.sh"]
+#[instrument]
+async fn empty_anilist_search_outage_is_not_cached_and_recovers_immediately() {
+    let mut journey = Journey::new(Upstream::EmptySearchThenSuccess).await;
+    let search = "Outage Recovery Anime";
+
+    // First search hits AniList during an outage returning Page.media: [].
+    let during_outage = journey
+        .dispatch(
+            command("anime", USER, Some(search)),
+            Some(("Page", json!({"search": search}))),
+        )
+        .await;
+    assert_eq!(
+        content(&during_outage),
+        "I couldn't find that anime on AniList."
+    );
+    assert!(during_outage.get("embeds").is_none());
+
+    // Confirm Redis did NOT store the empty search response.
+    let cached_during_outage: Option<String> = tokio::task::spawn_blocking(move || {
+        let client = redis::Client::open(env::var(REDIS_URL).expect("runner Redis URL"))
+            .expect("Redis client");
+        let mut connection = client.get_connection().expect("Redis connection");
+        redis::cmd("GET")
+            .arg(format!("Anime:{search}"))
+            .query(&mut connection)
+            .expect("query Redis key")
+    })
+    .await
+    .expect("Redis check task");
+    assert!(
+        cached_during_outage.is_none(),
+        "empty AniList search response must not be cached in Redis"
+    );
+
+    // Once AniList recovers, the very next search hits upstream and returns the real result.
+    let after_recovery = journey
+        .dispatch(
+            command("anime", USER, Some(search)),
+            Some(("Page", json!({"search": search}))),
+        )
+        .await;
+    assert_eq!(
+        after_recovery["embeds"][0]["url"],
+        "https://anilist.co/anime/900001"
+    );
+
+    // The recovered non-empty response IS cached and served without another upstream call.
+    let cached_hit = journey
+        .dispatch(command("anime", OTHER_USER, Some(search)), None)
+        .await;
+    assert_eq!(
+        cached_hit["embeds"][0]["url"],
+        "https://anilist.co/anime/900001"
+    );
 }

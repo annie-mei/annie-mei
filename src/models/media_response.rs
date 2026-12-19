@@ -4,7 +4,7 @@ use crate::{
 };
 
 use serde::Deserialize;
-use tracing::{debug, info};
+use tracing::{debug, info, instrument};
 
 #[derive(Deserialize, Debug)]
 pub struct FetchResponse<T> {
@@ -24,33 +24,26 @@ pub struct PageData<T> {
 }
 
 impl<T: Transformers + std::clone::Clone> FetchResponse<T> {
+    #[instrument(name = "anilist.media_response.no_results", skip(self))]
     pub fn no_results(&self) -> bool {
         self.data
             .as_ref()
-            .unwrap()
-            .page
-            .as_ref()
-            .unwrap()
-            .media_list
-            .as_ref()
-            .unwrap()
-            .is_empty()
+            .and_then(|data| data.page.as_ref())
+            .and_then(|page| page.media_list.as_ref())
+            .is_none_or(Vec::is_empty)
     }
 
     /// Borrow the backing media list, filtered by the requested media type.
     ///
     /// Returns references into `self` rather than clones so callers avoid
     /// duplicating every candidate just to narrow the set.
+    #[instrument(name = "anilist.media_response.filter", skip(self), fields(media_type = ?media_type))]
     pub fn filter(&self, media_type: MediaType) -> Vec<&T> {
         self.data
             .as_ref()
-            .unwrap()
-            .page
-            .as_ref()
-            .unwrap()
-            .media_list
-            .as_ref()
-            .unwrap()
+            .and_then(|data| data.page.as_ref())
+            .and_then(|page| page.media_list.as_deref())
+            .unwrap_or_default()
             .iter()
             .filter(|media| match media_type {
                 MediaType::Anime => media.get_type() == "anime",
@@ -231,5 +224,21 @@ mod tests {
             .expect("expected a match");
 
         assert_eq!(variant, TitleVariant::Romaji);
+    }
+
+    #[test]
+    fn fuzzy_match_handles_empty_or_null_page_containers_without_panicking() {
+        for payload in [
+            serde_json::json!({ "data": null }),
+            serde_json::json!({ "data": { "Page": null } }),
+            serde_json::json!({ "data": { "Page": { "media": null } } }),
+            serde_json::json!({ "data": { "Page": { "media": [] } } }),
+        ] {
+            let response: FetchResponse<Anime> =
+                serde_json::from_value(payload).expect("payload deserializes");
+            assert!(response.no_results());
+            assert!(response.filter(MediaType::Anime).is_empty());
+            assert!(response.fuzzy_match("frieren", MediaType::Anime).is_none());
+        }
     }
 }
