@@ -363,6 +363,7 @@ mod tests {
     }
 
     #[test]
+    #[instrument]
     fn has_character_results_distinguishes_non_empty_empty_and_errors() {
         assert_eq!(
             has_character_results(r#"{"data":{"Page":{"characters":[{"id":1}]}}}"#),
@@ -386,6 +387,7 @@ mod tests {
     }
 
     #[test]
+    #[instrument]
     fn cacheable_search_helpers_reject_empty_null_and_error_payloads() {
         use crate::models::media_type::MediaType;
 

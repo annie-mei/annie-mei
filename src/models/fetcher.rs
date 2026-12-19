@@ -480,6 +480,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[instrument]
     async fn media_search_caches_non_empty_response() {
         let payload = r#"{"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}}}"#;
         let (client, server) = spawn_mock_anilist(payload).await;
@@ -510,6 +511,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[instrument]
     async fn media_search_skips_caching_empty_response() {
         let payload = r#"{"data":{"Page":{"media":[]}}}"#;
         let (client, server) = spawn_mock_anilist(payload).await;
@@ -537,6 +539,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[instrument]
     async fn media_search_skips_caching_wrong_media_type_only_response() {
         let payload = r#"{"data":{"Page":{"media":[{"id":2,"type":"MANGA"}]}}}"#;
         let (client, server) = spawn_mock_anilist(payload).await;
@@ -564,6 +567,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[instrument]
     async fn media_search_skips_caching_graphql_error_response() {
         let payload = r#"{"data":null,"errors":[{"message":"Search temporarily unavailable"}]}"#;
         let (client, server) = spawn_mock_anilist(payload).await;
@@ -591,6 +595,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[instrument]
     async fn character_search_caches_non_empty_response() {
         let payload = r#"{"data":{"Page":{"characters":[{"id":40}]}}}"#;
         let (client, server) = spawn_mock_anilist(payload).await;
@@ -620,6 +625,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[instrument]
     async fn character_search_skips_caching_empty_response() {
         let payload = r#"{"data":{"Page":{"characters":[]}}}"#;
         let (client, server) = spawn_mock_anilist(payload).await;

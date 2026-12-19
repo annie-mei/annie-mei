@@ -229,6 +229,7 @@ mod tests {
     }
 
     #[test]
+    #[instrument]
     fn fuzzy_match_handles_empty_or_null_page_containers_without_panicking() {
         for payload in [
             serde_json::json!({ "data": null }),
@@ -246,6 +247,7 @@ mod tests {
     }
 
     #[test]
+    #[instrument]
     fn fuzzy_match_skips_null_elements_in_mixed_media_page() {
         let mut payload = anime_response_json("Attack on Titan", "Shingeki no Kyojin");
         payload["data"]["Page"]["media"]

@@ -170,6 +170,7 @@ mod tests {
     }
 
     #[test]
+    #[tracing::instrument]
     fn fuzzy_match_skips_null_elements_in_mixed_character_page() {
         let mut payload = character_response_json();
         payload["data"]["Page"]["characters"]
@@ -187,6 +188,7 @@ mod tests {
     }
 
     #[test]
+    #[tracing::instrument]
     fn all_null_character_list_returns_none() {
         let response: FetchResponse = serde_json::from_value(serde_json::json!({
             "data": { "Page": { "characters": [null] } }

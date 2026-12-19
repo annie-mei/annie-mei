@@ -788,6 +788,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[instrument]
     async fn recommendation_search_caches_non_empty_response() {
         let payload = r#"{"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}}}"#;
         let (client, server) = spawn_mock_anilist(payload).await;
@@ -822,6 +823,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[instrument]
     async fn recommendation_search_skips_caching_empty_response() {
         let payload = r#"{"data":{"Page":{"media":[]}}}"#;
         let (client, server) = spawn_mock_anilist(payload).await;
