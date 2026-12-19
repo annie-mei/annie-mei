@@ -13,7 +13,7 @@ Use this as the canonical agent workflow for Annie Mei pull requests.
 
 ## Authorization Boundary
 
-Treat **open**, **update**, **comment**, **review**, **merge**, and **close** as separate capabilities. Read **Factory authorization** in `AGENTS.md`: a verified owner-assigned factory ticket explicitly authorizes feature-branch pushes, PR creation/updates, review fixes, and gated merge together. Record that source in the execution contract and carry it forward; do not ask again for covered actions. The grant does not include PR comments, submitted reviews, or unrelated PR closure. Outside that policy, obtain specific authorization; an inspection or readiness request alone grants no mutation.
+Treat **open**, **update**, **comment**, **review**, **merge**, and **close** as separate capabilities. Read **Factory authorization** in `AGENTS.md`: a verified owner assignment or active CoS commission explicitly authorizes feature-branch pushes, PR creation/updates, review fixes, and gated merge together. Record that source in the execution contract and carry it forward; do not ask again for covered actions. The grant does not include PR comments, submitted reviews, or unrelated PR closure. Outside that policy, obtain specific authorization; an inspection or readiness request alone grants no mutation.
 
 Before a mutation, confirm the recorded authorization still covers its ticket, repository, action, and current owner restrictions. State the action at meaningful milestones, not as a fresh approval question. If authorization or a required gate is missing, stop and explain the specific blocker.
 
