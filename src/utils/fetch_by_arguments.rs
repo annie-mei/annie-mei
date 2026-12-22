@@ -62,18 +62,11 @@ fn kana_to_particle_spaced_romaji(input: &str) -> String {
         .join(" ")
 }
 
-/// Checks whether an AniList Page response contains at least one media entry.
-///
-/// Returns `None` when the response carries a GraphQL-level error (so the
-/// caller can short-circuit instead of retrying with a different search term).
-/// Returns `Some(true)` when media results exist, `Some(false)` when the
-/// response is valid but empty.
-#[instrument(name = "anilist.has_media_results", skip(response))]
-fn has_media_results(response: &str) -> Option<bool> {
-    let value: serde_json::Value = match serde_json::from_str(response) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
+/// Parses an AniList GraphQL response when it is valid JSON without GraphQL
+/// errors. Returns `None` on invalid JSON or non-empty `errors`.
+#[instrument(name = "anilist.parse_error_free_response", skip(response))]
+fn parse_error_free_response(response: &str) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(response).ok()?;
 
     if value
         .get("errors")
@@ -84,14 +77,83 @@ fn has_media_results(response: &str) -> Option<bool> {
         return None;
     }
 
+    Some(value)
+}
+
+#[instrument(name = "anilist.has_page_results", skip(response))]
+fn has_page_results(response: &str, array_field: &str) -> Option<bool> {
+    let value = parse_error_free_response(response)?;
+
     Some(
         value
             .get("data")
             .and_then(|d| d.get("Page"))
-            .and_then(|p| p.get("media"))
-            .and_then(|m| m.as_array())
-            .is_some_and(|a| !a.is_empty()),
+            .and_then(|p| p.get(array_field))
+            .and_then(|items| items.as_array())
+            .is_some_and(|a| a.iter().any(|item| !item.is_null())),
     )
+}
+
+/// Checks whether an AniList Page response contains at least one media entry.
+///
+/// Returns `None` when the response carries a GraphQL-level error (so the
+/// caller can short-circuit instead of retrying with a different search term).
+/// Returns `Some(true)` when media results exist, `Some(false)` when the
+/// response is valid but empty.
+#[instrument(name = "anilist.has_media_results", skip(response))]
+fn has_media_results(response: &str) -> Option<bool> {
+    has_page_results(response, "media")
+}
+
+/// Checks whether an AniList Page response contains at least one character entry.
+#[instrument(name = "anilist.has_character_results", skip(response))]
+fn has_character_results(response: &str) -> Option<bool> {
+    has_page_results(response, "characters")
+}
+
+/// Returns true only when an AniList media search payload is error-free and
+/// contains at least one item in `data.Page.media` matching the requested
+/// `media_type` (case-insensitively).
+#[instrument(
+    name = "anilist.is_cacheable_media_search_response",
+    skip(response),
+    fields(media_type = ?media_type)
+)]
+pub fn is_cacheable_media_search_response(
+    response: &str,
+    media_type: crate::models::media_type::MediaType,
+) -> bool {
+    let Some(value) = parse_error_free_response(response) else {
+        return false;
+    };
+
+    let expected_type = match media_type {
+        crate::models::media_type::MediaType::Anime => "anime",
+        crate::models::media_type::MediaType::Manga => "manga",
+    };
+
+    value
+        .get("data")
+        .and_then(|d| d.get("Page"))
+        .and_then(|p| p.get("media"))
+        .and_then(|items| items.as_array())
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| t.eq_ignore_ascii_case(expected_type))
+            })
+        })
+}
+
+/// Returns true only when an AniList character search payload is error-free and
+/// contains at least one item in `data.Page.characters`.
+#[instrument(
+    name = "anilist.is_cacheable_character_search_response",
+    skip(response)
+)]
+pub fn is_cacheable_character_search_response(response: &str) -> bool {
+    has_character_results(response) == Some(true)
 }
 
 #[instrument(
@@ -298,6 +360,96 @@ mod tests {
     fn has_media_results_none_for_graphql_errors() {
         let json = r#"{"data":null,"errors":[{"message":"query error"}]}"#;
         assert_eq!(has_media_results(json), None);
+    }
+
+    #[test]
+    #[instrument]
+    fn has_character_results_distinguishes_non_empty_empty_and_errors() {
+        assert_eq!(
+            has_character_results(r#"{"data":{"Page":{"characters":[{"id":1}]}}}"#),
+            Some(true)
+        );
+        assert_eq!(
+            has_character_results(r#"{"data":{"Page":{"characters":[]}}}"#),
+            Some(false)
+        );
+        assert_eq!(
+            has_character_results(r#"{"data":{"Page":{"characters":null}}}"#),
+            Some(false)
+        );
+        assert_eq!(
+            has_character_results(
+                r#"{"data":{"Page":{"characters":[{"id":1}]}},"errors":[{"message":"outage"}]}"#
+            ),
+            None
+        );
+        assert_eq!(has_character_results("not json"), None);
+    }
+
+    #[test]
+    #[instrument]
+    fn cacheable_search_helpers_reject_empty_null_and_error_payloads() {
+        use crate::models::media_type::MediaType;
+
+        assert!(is_cacheable_media_search_response(
+            r#"{"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}}}"#,
+            MediaType::Anime
+        ));
+        assert!(is_cacheable_media_search_response(
+            r#"{"data":{"Page":{"media":[{"id":2,"type":"MANGA"}]}}}"#,
+            MediaType::Manga
+        ));
+        assert!(!is_cacheable_media_search_response(
+            r#"{"data":{"Page":{"media":[{"id":2,"type":"MANGA"}]}}}"#,
+            MediaType::Anime
+        ));
+        assert!(!is_cacheable_media_search_response(
+            r#"{"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}}}"#,
+            MediaType::Manga
+        ));
+        assert!(!is_cacheable_media_search_response(
+            r#"{"data":{"Page":{"media":[]}}}"#,
+            MediaType::Anime
+        ));
+        assert!(!is_cacheable_media_search_response(
+            r#"{"data":{"Page":{"media":null}}}"#,
+            MediaType::Anime
+        ));
+        assert!(!is_cacheable_media_search_response(
+            r#"{"data":{"Page":{"media":[null]}}}"#,
+            MediaType::Anime
+        ));
+        assert!(!is_cacheable_media_search_response(
+            r#"{"data":null,"errors":[{"message":"search unavailable"}]}"#,
+            MediaType::Anime
+        ));
+        assert!(!is_cacheable_media_search_response(
+            r#"{"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}},"errors":[{"message":"partial error"}]}"#,
+            MediaType::Anime
+        ));
+        assert!(!is_cacheable_media_search_response(
+            r#"{"data":{"Page":{"characters":[{"id":1}]}}}"#,
+            MediaType::Anime
+        ));
+
+        assert!(is_cacheable_character_search_response(
+            r#"{"data":{"Page":{"characters":[{"id":40}]}}}"#
+        ));
+        assert!(!is_cacheable_character_search_response(
+            r#"{"data":{"Page":{"characters":[]}}}"#
+        ));
+        assert!(!is_cacheable_character_search_response(
+            r#"{"data":{"Page":{"characters":null}}}"#
+        ));
+        assert!(!is_cacheable_character_search_response(
+            r#"{"data":{"Page":{"characters":[null]}}}"#
+        ));
+        assert!(!is_cacheable_character_search_response(
+            r#"{"data":null,"errors":[{"message":"search unavailable"}]}"#
+        ));
+        assert!(!is_cacheable_character_search_response(
+            r#"{"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}}}"#
+        ));
     }
 
     mod prop_tests {

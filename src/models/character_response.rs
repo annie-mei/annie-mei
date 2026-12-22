@@ -1,7 +1,7 @@
 use crate::{models::anilist_character::Character, utils::fuzzy::fuzzy_matcher};
 
 use serde::Deserialize;
-use tracing::{debug, info};
+use tracing::{debug, info, instrument};
 
 #[derive(Deserialize, Debug)]
 pub struct FetchResponse {
@@ -16,16 +16,24 @@ pub struct Page {
 
 #[derive(Deserialize, Debug)]
 pub struct PageData {
-    pub characters: Option<Vec<Character>>,
+    pub characters: Option<Vec<Option<Character>>>,
 }
 
 impl FetchResponse {
-    pub fn characters(&self) -> Option<&[Character]> {
-        self.data.as_ref()?.page.as_ref()?.characters.as_deref()
+    #[instrument(name = "anilist.character_response.characters", skip(self))]
+    pub fn characters(&self) -> Vec<&Character> {
+        self.data
+            .as_ref()
+            .and_then(|data| data.page.as_ref())
+            .and_then(|page| page.characters.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Option::as_ref)
+            .collect()
     }
 
     pub fn fuzzy_match(&self, user_input: &str, allow_spoilers: bool) -> Option<Character> {
-        let characters = self.characters()?;
+        let characters = self.characters();
         if characters.is_empty() {
             return None;
         }
@@ -59,6 +67,7 @@ impl FetchResponse {
             return characters
                 .iter()
                 .find(|character| character.name().has_alias(&matched_alias, allow_spoilers))
+                .copied()
                 .cloned();
         }
 
@@ -72,8 +81,8 @@ impl FetchResponse {
         }
 
         match top_name_match.index {
-            usize::MAX => characters.first().cloned(),
-            index => characters.get(index).cloned(),
+            usize::MAX => characters.first().copied().cloned(),
+            index => characters.get(index).copied().cloned(),
         }
     }
 }
@@ -158,5 +167,34 @@ mod tests {
             .expect("expected a spoiler alias match");
 
         assert_eq!(character.transform_name(), "Monkey D. Luffy");
+    }
+
+    #[test]
+    #[tracing::instrument]
+    fn fuzzy_match_skips_null_elements_in_mixed_character_page() {
+        let mut payload = character_response_json();
+        payload["data"]["Page"]["characters"]
+            .as_array_mut()
+            .expect("characters array")
+            .insert(0, serde_json::Value::Null);
+
+        let response: FetchResponse =
+            serde_json::from_value(payload).expect("mixed null character payload deserializes");
+        let character = response
+            .fuzzy_match("Monkey D. Luffy", false)
+            .expect("expected valid character item to match despite leading null");
+
+        assert_eq!(character.transform_name(), "Monkey D. Luffy");
+    }
+
+    #[test]
+    #[tracing::instrument]
+    fn all_null_character_list_returns_none() {
+        let response: FetchResponse = serde_json::from_value(serde_json::json!({
+            "data": { "Page": { "characters": [null] } }
+        }))
+        .expect("payload deserializes");
+
+        assert!(response.fuzzy_match("luffy", false).is_none());
     }
 }

@@ -12,7 +12,10 @@ use crate::{
         media_type::MediaType as Type, transformers::Transformers,
     },
     utils::{
-        fetch_by_arguments::{fetch_by_id, fetch_by_name, fetch_by_raw_name},
+        fetch_by_arguments::{
+            fetch_by_id, fetch_by_name, fetch_by_raw_name, is_cacheable_character_search_response,
+            is_cacheable_media_search_response,
+        },
         redis::{check_cache, try_to_cache_response},
         requests::anilist::AniListClient,
     },
@@ -55,14 +58,43 @@ pub trait Response {
 #[instrument(
     name = "anilist.fetch_from_network_and_cache",
     skip(client, search_query),
-    fields(cache_key = %cache_key, lookup_len = lookup_value.len())
+    fields(cache_key = %cache_key, media_type = ?media_type, lookup_len = lookup_value.len())
 )]
 async fn fetch_from_network_and_cache(
     client: &AniListClient,
     search_query: String,
     lookup_value: String,
     cache_key: String,
+    media_type: Type,
 ) -> Option<String> {
+    fetch_from_network_and_cache_with_writer(
+        client,
+        search_query,
+        lookup_value,
+        cache_key,
+        media_type,
+        write_cached_anilist_response_async,
+    )
+    .await
+}
+
+#[instrument(
+    name = "anilist.fetch_from_network_and_cache_with_writer",
+    skip(client, search_query, write_cache),
+    fields(cache_key = %cache_key, media_type = ?media_type, lookup_len = lookup_value.len())
+)]
+async fn fetch_from_network_and_cache_with_writer<W, Fut>(
+    client: &AniListClient,
+    search_query: String,
+    lookup_value: String,
+    cache_key: String,
+    media_type: Type,
+    write_cache: W,
+) -> Option<String>
+where
+    W: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let response = match fetch_by_name(client, search_query, lookup_value).await {
         Ok(data) => data,
         Err(err) => {
@@ -71,14 +103,13 @@ async fn fetch_from_network_and_cache(
         }
     };
 
-    let cache_key_for_write = cache_key.clone();
-    let response_to_cache = response.clone();
-    if let Err(err) = task::spawn_blocking(move || {
-        write_cached_anilist_response(cache_key_for_write, response_to_cache)
-    })
-    .await
-    {
-        error!(error = %err, cache_key = %cache_key, "Failed to cache AniList response");
+    if is_cacheable_media_search_response(&response, media_type) {
+        write_cache(cache_key, response.clone()).await;
+    } else {
+        info!(
+            cache_key = %cache_key,
+            "Skipping Redis cache write for empty or uncacheable AniList media search response"
+        );
     }
 
     Some(response)
@@ -95,6 +126,32 @@ async fn fetch_raw_from_network_and_cache(
     lookup_value: String,
     cache_key: String,
 ) -> Option<String> {
+    fetch_raw_from_network_and_cache_with_writer(
+        client,
+        search_query,
+        lookup_value,
+        cache_key,
+        write_cached_anilist_response_async,
+    )
+    .await
+}
+
+#[instrument(
+    name = "anilist.fetch_raw_from_network_and_cache_with_writer",
+    skip(client, search_query, write_cache),
+    fields(cache_key = %cache_key, lookup_len = lookup_value.len())
+)]
+async fn fetch_raw_from_network_and_cache_with_writer<W, Fut>(
+    client: &AniListClient,
+    search_query: String,
+    lookup_value: String,
+    cache_key: String,
+    write_cache: W,
+) -> Option<String>
+where
+    W: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let response = match fetch_by_raw_name(client, search_query, lookup_value).await {
         Ok(data) => data,
         Err(err) => {
@@ -103,17 +160,31 @@ async fn fetch_raw_from_network_and_cache(
         }
     };
 
-    let cache_key_for_write = cache_key.clone();
-    let response_to_cache = response.clone();
-    if let Err(err) = task::spawn_blocking(move || {
-        write_cached_anilist_response(cache_key_for_write, response_to_cache)
-    })
-    .await
-    {
-        error!(error = %err, cache_key = %cache_key, "Failed to cache AniList response");
+    if is_cacheable_character_search_response(&response) {
+        write_cache(cache_key, response.clone()).await;
+    } else {
+        info!(
+            cache_key = %cache_key,
+            "Skipping Redis cache write for empty or uncacheable AniList character search response"
+        );
     }
 
     Some(response)
+}
+
+#[instrument(
+    name = "anilist.write_cache_async",
+    skip(cache_key, response),
+    fields(cache_key = %cache_key)
+)]
+async fn write_cached_anilist_response_async(cache_key: String, response: String) {
+    let cache_key_for_write = cache_key.clone();
+    if let Err(err) =
+        task::spawn_blocking(move || write_cached_anilist_response(cache_key_for_write, response))
+            .await
+    {
+        error!(error = %err, cache_key = %cache_key, "Failed to cache AniList response");
+    }
 }
 
 #[instrument(name = "anilist.read_cache_blocking", skip(cache_key), fields(cache_key = %cache_key))]
@@ -182,6 +253,7 @@ pub async fn fetch<
                         search_query.clone(),
                         lookup_value.clone(),
                         cache_key.clone(),
+                        media_type.clone(),
                     )
                     .await?
                 }
@@ -192,6 +264,7 @@ pub async fn fetch<
                         search_query,
                         lookup_value,
                         cache_key.clone(),
+                        media_type.clone(),
                     )
                     .await?
                 }
@@ -354,5 +427,227 @@ impl Response for CharacterConfig {
 
     fn get_search_query(&self) -> String {
         self.search_query.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[instrument(name = "anilist.fetcher.test.spawn_mock_anilist", skip(body))]
+    async fn spawn_mock_anilist(
+        body: &'static str,
+    ) -> (AniListClient, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock AniList server");
+        let address = listener.local_addr().expect("read mock AniList address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .expect("accept mock AniList request");
+            let mut request_buf = [0_u8; 4096];
+            let _ = socket.read(&mut request_buf).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write mock AniList response");
+        });
+
+        let client = AniListClient::new(
+            format!("http://{address}/graphql")
+                .parse()
+                .expect("valid mock URL"),
+            Duration::from_secs(2),
+        )
+        .expect("create mock AniList client");
+
+        (client, server)
+    }
+
+    #[tokio::test]
+    #[instrument]
+    async fn media_search_caches_non_empty_response() {
+        let payload = r#"{"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}}}"#;
+        let (client, server) = spawn_mock_anilist(payload).await;
+        let writes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let writes_for_closure = Arc::clone(&writes);
+
+        let result = fetch_from_network_and_cache_with_writer(
+            &client,
+            FETCH_ANIME.to_string(),
+            "frieren".to_string(),
+            "Anime:frieren".to_string(),
+            Type::Anime,
+            move |key, response| async move {
+                writes_for_closure
+                    .lock()
+                    .expect("lock writes")
+                    .push((key, response));
+            },
+        )
+        .await;
+
+        server.await.expect("mock AniList task finishes");
+        assert_eq!(result.as_deref(), Some(payload));
+        assert_eq!(
+            *writes.lock().expect("lock writes"),
+            vec![("Anime:frieren".to_string(), payload.to_string())]
+        );
+    }
+
+    #[tokio::test]
+    #[instrument]
+    async fn media_search_skips_caching_empty_response() {
+        let payload = r#"{"data":{"Page":{"media":[]}}}"#;
+        let (client, server) = spawn_mock_anilist(payload).await;
+        let writes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let writes_for_closure = Arc::clone(&writes);
+
+        let result = fetch_from_network_and_cache_with_writer(
+            &client,
+            FETCH_MANGA.to_string(),
+            "frieren".to_string(),
+            "Manga:frieren".to_string(),
+            Type::Manga,
+            move |key, response| async move {
+                writes_for_closure
+                    .lock()
+                    .expect("lock writes")
+                    .push((key, response));
+            },
+        )
+        .await;
+
+        server.await.expect("mock AniList task finishes");
+        assert_eq!(result.as_deref(), Some(payload));
+        assert!(writes.lock().expect("lock writes").is_empty());
+    }
+
+    #[tokio::test]
+    #[instrument]
+    async fn media_search_skips_caching_wrong_media_type_only_response() {
+        let payload = r#"{"data":{"Page":{"media":[{"id":2,"type":"MANGA"}]}}}"#;
+        let (client, server) = spawn_mock_anilist(payload).await;
+        let writes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let writes_for_closure = Arc::clone(&writes);
+
+        let result = fetch_from_network_and_cache_with_writer(
+            &client,
+            FETCH_ANIME.to_string(),
+            "manga-only-title".to_string(),
+            "Anime:manga-only-title".to_string(),
+            Type::Anime,
+            move |key, response| async move {
+                writes_for_closure
+                    .lock()
+                    .expect("lock writes")
+                    .push((key, response));
+            },
+        )
+        .await;
+
+        server.await.expect("mock AniList task finishes");
+        assert_eq!(result.as_deref(), Some(payload));
+        assert!(writes.lock().expect("lock writes").is_empty());
+    }
+
+    #[tokio::test]
+    #[instrument]
+    async fn media_search_skips_caching_graphql_error_response() {
+        let payload = r#"{"data":null,"errors":[{"message":"Search temporarily unavailable"}]}"#;
+        let (client, server) = spawn_mock_anilist(payload).await;
+        let writes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let writes_for_closure = Arc::clone(&writes);
+
+        let result = fetch_from_network_and_cache_with_writer(
+            &client,
+            FETCH_ANIME.to_string(),
+            "frieren".to_string(),
+            "Anime:frieren".to_string(),
+            Type::Anime,
+            move |key, response| async move {
+                writes_for_closure
+                    .lock()
+                    .expect("lock writes")
+                    .push((key, response));
+            },
+        )
+        .await;
+
+        server.await.expect("mock AniList task finishes");
+        assert_eq!(result.as_deref(), Some(payload));
+        assert!(writes.lock().expect("lock writes").is_empty());
+    }
+
+    #[tokio::test]
+    #[instrument]
+    async fn character_search_caches_non_empty_response() {
+        let payload = r#"{"data":{"Page":{"characters":[{"id":40}]}}}"#;
+        let (client, server) = spawn_mock_anilist(payload).await;
+        let writes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let writes_for_closure = Arc::clone(&writes);
+
+        let result = fetch_raw_from_network_and_cache_with_writer(
+            &client,
+            FETCH_CHARACTER.to_string(),
+            "luffy".to_string(),
+            "character:v2:luffy".to_string(),
+            move |key, response| async move {
+                writes_for_closure
+                    .lock()
+                    .expect("lock writes")
+                    .push((key, response));
+            },
+        )
+        .await;
+
+        server.await.expect("mock AniList task finishes");
+        assert_eq!(result.as_deref(), Some(payload));
+        assert_eq!(
+            *writes.lock().expect("lock writes"),
+            vec![("character:v2:luffy".to_string(), payload.to_string())]
+        );
+    }
+
+    #[tokio::test]
+    #[instrument]
+    async fn character_search_skips_caching_empty_response() {
+        let payload = r#"{"data":{"Page":{"characters":[]}}}"#;
+        let (client, server) = spawn_mock_anilist(payload).await;
+        let writes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let writes_for_closure = Arc::clone(&writes);
+
+        let result = fetch_raw_from_network_and_cache_with_writer(
+            &client,
+            FETCH_CHARACTER.to_string(),
+            "luffy".to_string(),
+            "character:v2:luffy".to_string(),
+            move |key, response| async move {
+                writes_for_closure
+                    .lock()
+                    .expect("lock writes")
+                    .push((key, response));
+            },
+        )
+        .await;
+
+        server.await.expect("mock AniList task finishes");
+        assert_eq!(result.as_deref(), Some(payload));
+        assert!(writes.lock().expect("lock writes").is_empty());
     }
 }

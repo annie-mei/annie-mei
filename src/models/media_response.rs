@@ -4,7 +4,7 @@ use crate::{
 };
 
 use serde::Deserialize;
-use tracing::{debug, info};
+use tracing::{debug, info, instrument};
 
 #[derive(Deserialize, Debug)]
 pub struct FetchResponse<T> {
@@ -20,38 +20,33 @@ pub struct Page<T> {
 #[serde(rename_all = "camelCase")]
 pub struct PageData<T> {
     #[serde(rename = "media")]
-    pub media_list: Option<Vec<T>>,
+    pub media_list: Option<Vec<Option<T>>>,
 }
 
 impl<T: Transformers + std::clone::Clone> FetchResponse<T> {
+    #[instrument(name = "anilist.media_response.no_results", skip(self))]
     pub fn no_results(&self) -> bool {
-        self.data
+        !self
+            .data
             .as_ref()
-            .unwrap()
-            .page
-            .as_ref()
-            .unwrap()
-            .media_list
-            .as_ref()
-            .unwrap()
-            .is_empty()
+            .and_then(|data| data.page.as_ref())
+            .and_then(|page| page.media_list.as_deref())
+            .is_some_and(|items| items.iter().any(Option::is_some))
     }
 
     /// Borrow the backing media list, filtered by the requested media type.
     ///
     /// Returns references into `self` rather than clones so callers avoid
     /// duplicating every candidate just to narrow the set.
+    #[instrument(name = "anilist.media_response.filter", skip(self), fields(media_type = ?media_type))]
     pub fn filter(&self, media_type: MediaType) -> Vec<&T> {
         self.data
             .as_ref()
-            .unwrap()
-            .page
-            .as_ref()
-            .unwrap()
-            .media_list
-            .as_ref()
-            .unwrap()
+            .and_then(|data| data.page.as_ref())
+            .and_then(|page| page.media_list.as_deref())
+            .unwrap_or_default()
             .iter()
+            .filter_map(Option::as_ref)
             .filter(|media| match media_type {
                 MediaType::Anime => media.get_type() == "anime",
                 MediaType::Manga => media.get_type() == "manga",
@@ -231,5 +226,43 @@ mod tests {
             .expect("expected a match");
 
         assert_eq!(variant, TitleVariant::Romaji);
+    }
+
+    #[test]
+    #[instrument]
+    fn fuzzy_match_handles_empty_or_null_page_containers_without_panicking() {
+        for payload in [
+            serde_json::json!({ "data": null }),
+            serde_json::json!({ "data": { "Page": null } }),
+            serde_json::json!({ "data": { "Page": { "media": null } } }),
+            serde_json::json!({ "data": { "Page": { "media": [] } } }),
+            serde_json::json!({ "data": { "Page": { "media": [null] } } }),
+        ] {
+            let response: FetchResponse<Anime> =
+                serde_json::from_value(payload).expect("payload deserializes");
+            assert!(response.no_results());
+            assert!(response.filter(MediaType::Anime).is_empty());
+            assert!(response.fuzzy_match("frieren", MediaType::Anime).is_none());
+        }
+    }
+
+    #[test]
+    #[instrument]
+    fn fuzzy_match_skips_null_elements_in_mixed_media_page() {
+        let mut payload = anime_response_json("Attack on Titan", "Shingeki no Kyojin");
+        payload["data"]["Page"]["media"]
+            .as_array_mut()
+            .expect("media array")
+            .insert(0, serde_json::Value::Null);
+
+        let response: FetchResponse<Anime> =
+            serde_json::from_value(payload).expect("mixed null media payload deserializes");
+        assert!(!response.no_results());
+
+        let (matched, variant) = response
+            .fuzzy_match("Attack on Titan", MediaType::Anime)
+            .expect("expected valid media item to match despite leading null");
+        assert_eq!(matched.get_english_title(), Some("Attack on Titan"));
+        assert_eq!(variant, TitleVariant::English);
     }
 }
