@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 REPOSITORY = "annie-mei/annie-mei"
+COS_THREAD = "T-01a27d05-3606-70af-8ac2-95bd72c99343"
+ORB_KEY = "SHA256:B7sxfUqECjy0x3k0AuOUUP4lyHG5YgeJXOZiRqwLq0I"
 
 
 class Unknown(Exception):
@@ -81,9 +83,33 @@ def matches(patterns, tag):
     return False
 
 
-def check_rules(tag):
+def release_actor(rule, approved):
+    # The thread ID prevents accidental worker dispatch. GitHub enforces account
+    # membership, and the separate signing probe proves possession of the key.
+    if (
+        rule["id"] != 16624666
+        or rule["rules"] != [{"type": "creation"}]
+        or rule.get("current_user_can_bypass") != "always"
+        or os.getenv("AMP_THREAD_ID") != COS_THREAD
+        or approved != [ORB_KEY]
+    ):
+        return False
+    team = "orgs/annie-mei/teams/bot-release-signers"
+    team_id = api(team)["id"]
+    return (
+        rule["bypass_actors"] == [
+            {"actor_type": "Team", "actor_id": team_id, "bypass_mode": "always"}
+        ]
+        and api("user")["id"] == 16740549
+        and [member["id"] for member in api(f"{team}/members", collection=True)]
+        == [16740549]
+    )
+
+
+def check_rules(tag, approved):
     restricted = []
     unknowns = []
+    authorized = immutable = False
     for summary in api(
         f"repos/{REPOSITORY}/rulesets?includes_parents=true", collection=True
     ):
@@ -98,8 +124,12 @@ def check_rules(tag):
                 continue
             types = {entry["type"] for entry in rule["rules"]}
             if "creation" in types:
-                # A configured admin exemption is not permission to bypass the rule.
-                restricted.append(rule["id"])
+                if release_actor(rule, approved):
+                    authorized = True
+                else:
+                    restricted.append(rule["id"])
+            if {"update", "deletion"} <= types and rule.get("bypass_actors") == []:
+                immutable = True
             if types - {"creation", "update", "deletion"}:
                 raise Unknown("Additional tag rules require manual evaluation")
         except (Unknown, KeyError, TypeError, ValueError) as error:
@@ -112,7 +142,7 @@ def check_rules(tag):
             )
     if restricted:
         return "blocked", {
-            "reason": "Tag creation is restricted, even for bypass actors",
+            "reason": "Tag creation requires the CoS and a creation-only signer team rule",
             "rulesets": restricted,
             "unknowns": unknowns,
         }
@@ -121,7 +151,9 @@ def check_rules(tag):
             "reason": "Tag rules require manual evaluation",
             "unknowns": unknowns,
         }
-    return "ready", {"reason": "No applicable active tag-creation restriction found"}
+    if not authorized or not immutable:
+        return "blocked", {"reason": "Missing CoS creation or immutable tag protection"}
+    return "ready", {"reason": "CoS creation allowed; updates and deletion restricted"}
 
 
 def check_signing(commit, tag, approved):
@@ -353,7 +385,7 @@ def main():
 
     if check("source", source):
         if check("new_tag", new_tag) and check(
-            "tag_rules", lambda: check_rules(args.tag)
+            "tag_rules", lambda: check_rules(args.tag, args.approved_key)
         ):
             check(
                 "tag_signing",
