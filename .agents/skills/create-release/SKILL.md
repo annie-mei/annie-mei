@@ -10,7 +10,7 @@ metadata:
 
 ## Overview
 
-This skill guides you through creating a release for Annie Mei using trunk-based development. Releases are created by tagging commits on `main`, then manually running `build-release.yml` from `main` against the release tag so the build can reuse the Rust release cache warmed by normal `main` builds.
+Only the [Chief of Staff](https://ampcode.com/threads/T-01a27d05-3606-70af-8ac2-95bd72c99343) signs and pushes new bot release tags. Workers send the CoS their ticket, merged commit, version, and gate evidence and wait for the verified remote tag. The CoS rechecks the assignment and gates against current `main` before signing. Record one deployment owner before dispatching `build-release.yml` from `main` against the verified tag.
 
 ## Phase 1: Preflight (no remote mutations)
 
@@ -38,11 +38,10 @@ Run from the repository root, substituting the approved values:
 ```bash
 python3 .agents/skills/create-release/scripts/preflight.py vX.Y.Z \
   --commit FULL_APPROVED_COMMIT_SHA \
-  --approved-key 'SHA256:APPROVED_SIGNING_FINGERPRINT'
+  --approved-key 'SHA256:B7sxfUqECjy0x3k0AuOUUP4lyHG5YgeJXOZiRqwLq0I'
 ```
 
-Repeat `--approved-key` only for additional owner-approved keys. The checker is
-for **new releases**: any existing local tag, remote tag, or GitHub release blocks
+The checker requires the approved Orb key above and is for **new releases**: any existing local tag, remote tag, or GitHub release blocks
 this path. Reusing an existing release requires a separate explicit plan; do not
 delete or overwrite anything to make preflight pass.
 
@@ -67,8 +66,7 @@ The JSON report has scope `new-release-git-and-github-preflight` and exit codes:
 | `blocked` | 1 | A known prerequisite fails; report it and stop |
 | `unknown` | 2 | Evidence is unavailable or unsupported; do not treat it as passing |
 
-Unsupported rules/signers and denied APIs fail closed. An admin exemption does
-not make a creation restriction pass. Known creation restrictions remain `blocked`
+GitHub authorizes an account, not an Amp thread. The thread ID check prevents accidental worker use. Ruleset `16624666` must restrict creation alone to the `bot-release-signers` team with only `InfernapeXavier`. A separate active rule must forbid updates and deletions without exceptions. Neither general admin access nor missing protections qualifies. Unsupported rules/signers and denied APIs fail closed. Known creation restrictions remain `blocked`
 even when other rules are unknown; the report retains both findings.
 Never substitute a signer, register a key,
 disable signing/hooks, retry a failed Git operation, or relax a rule automatically.

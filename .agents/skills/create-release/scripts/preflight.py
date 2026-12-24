@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 REPOSITORY = "annie-mei/annie-mei"
+COS_THREAD = "T-01a27d05-3606-70af-8ac2-95bd72c99343"
+ORB_KEY = "SHA256:B7sxfUqECjy0x3k0AuOUUP4lyHG5YgeJXOZiRqwLq0I"
 
 
 class Unknown(Exception):
@@ -81,9 +83,32 @@ def matches(patterns, tag):
     return False
 
 
+def release_actor(rule):
+    # The thread ID prevents accidental worker dispatch. GitHub enforces account
+    # membership, and the separate signing probe proves possession of the key.
+    if (
+        rule["id"] != 16624666
+        or rule["rules"] != [{"type": "creation"}]
+        or rule.get("current_user_can_bypass") != "always"
+        or os.getenv("AMP_THREAD_ID") != COS_THREAD
+    ):
+        return False
+    team = "orgs/annie-mei/teams/bot-release-signers"
+    team_id = api(team)["id"]
+    return (
+        rule["bypass_actors"] == [
+            {"actor_type": "Team", "actor_id": team_id, "bypass_mode": "always"}
+        ]
+        and api("user")["id"] == 16740549
+        and [member["id"] for member in api(f"{team}/members", collection=True)]
+        == [16740549]
+    )
+
+
 def check_rules(tag):
     restricted = []
     unknowns = []
+    authorized = immutable = False
     for summary in api(
         f"repos/{REPOSITORY}/rulesets?includes_parents=true", collection=True
     ):
@@ -98,8 +123,12 @@ def check_rules(tag):
                 continue
             types = {entry["type"] for entry in rule["rules"]}
             if "creation" in types:
-                # A configured admin exemption is not permission to bypass the rule.
-                restricted.append(rule["id"])
+                if release_actor(rule):
+                    authorized = True
+                else:
+                    restricted.append(rule["id"])
+            if {"update", "deletion"} <= types and rule.get("bypass_actors") == []:
+                immutable = True
             if types - {"creation", "update", "deletion"}:
                 raise Unknown("Additional tag rules require manual evaluation")
         except (Unknown, KeyError, TypeError, ValueError) as error:
@@ -112,7 +141,7 @@ def check_rules(tag):
             )
     if restricted:
         return "blocked", {
-            "reason": "Tag creation is restricted, even for bypass actors",
+            "reason": "Tag creation requires the CoS and a creation-only signer team rule",
             "rulesets": restricted,
             "unknowns": unknowns,
         }
@@ -121,7 +150,9 @@ def check_rules(tag):
             "reason": "Tag rules require manual evaluation",
             "unknowns": unknowns,
         }
-    return "ready", {"reason": "No applicable active tag-creation restriction found"}
+    if not authorized or not immutable:
+        return "blocked", {"reason": "Missing CoS creation or immutable tag protection"}
+    return "ready", {"reason": "CoS creation allowed; updates and deletion restricted"}
 
 
 def check_signing(commit, tag, approved):
@@ -221,17 +252,15 @@ def main():
         "--approved-key",
         action="append",
         required=True,
-        help="Owner-approved SSH SHA256 fingerprint; repeatable",
+        help="Supply the pinned CoS Orb SSH fingerprint exactly once",
     )
     args = parser.parse_args()
     if not re.fullmatch(r"v\d+\.\d+\.\d+", args.tag) or not re.fullmatch(
         r"[0-9a-f]{40}", args.commit
     ):
         parser.error("Use a vX.Y.Z tag and a full lowercase commit SHA")
-    if any(
-        not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", key) for key in args.approved_key
-    ):
-        parser.error("Approved keys must be SHA256 SSH fingerprints")
+    if args.approved_key != [ORB_KEY]:
+        parser.error("--approved-key must be the pinned CoS Orb fingerprint exactly once")
 
     checks = []
 

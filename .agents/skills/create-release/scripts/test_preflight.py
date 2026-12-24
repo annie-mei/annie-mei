@@ -27,6 +27,7 @@ class PreflightTests(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": os.devnull,
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "PREFLIGHT_FIXTURES": str(self.root / "api.json"),
+            "AMP_THREAD_ID": "T-01a27d05-3606-70af-8ac2-95bd72c99343",
         }
         # Isolate these generated-key fixtures from inherited Git overrides.
         for key in list(self.env):
@@ -65,8 +66,25 @@ class PreflightTests(unittest.TestCase):
             f"{REPO}/git/ref/heads/main": {"object": {"sha": self.commit}},
             f"{REPO}/git/ref/tags/v3.10.18": {"error": 404},
             f"{REPO}/releases/tags/v3.10.18": {"error": 404},
-            f"{REPO}/rulesets?includes_parents=true": [[]],
-            "user": {"login": "test-owner"},
+            f"{REPO}/rulesets?includes_parents=true": [[
+                {"id": i, "target": "tag", "enforcement": "active"} for i in (16624666, 99)
+            ]],
+            f"{REPO}/rulesets/16624666": {
+                "id": 16624666,
+                "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+                "rules": [{"type": "creation"}],
+                "current_user_can_bypass": "always",
+                "bypass_actors": [{"actor_type": "Team", "actor_id": 8, "bypass_mode": "always"}],
+            },
+            f"{REPO}/rulesets/99": {
+                "id": 99,
+                "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+                "rules": [{"type": "update"}, {"type": "deletion"}],
+                "bypass_actors": [],
+            },
+            "orgs/annie-mei/teams/bot-release-signers": {"id": 8},
+            "orgs/annie-mei/teams/bot-release-signers/members": [[{"id": 16740549}]],
+            "user": {"login": "test-owner", "id": 16740549},
             "users/test-owner/ssh_signing_keys": [
                 [{"key": Path(str(self.key) + ".pub").read_text().strip()}]
             ],
@@ -105,7 +123,11 @@ print(json.dumps(data))
         result = subprocess.run(
             [
                 sys.executable,
-                str(SCRIPT),
+                "-B", "-c",
+                # Substitute the disposable public key pin, never a real signing key.
+                f"import sys; sys.path.insert(0, {str(SCRIPT.parent.resolve())!r}); "
+                f"import preflight; preflight.ORB_KEY = {self.fingerprint!r}; "
+                "sys.exit(preflight.main())",
                 "v3.10.18",
                 "--commit",
                 self.commit,
@@ -253,11 +275,34 @@ print(json.dumps(data))
                     self.preflight("unknown")
             self.responses[path] = original
 
+    def test_signer_and_immutability_are_both_required(self):
+        self.preflight("blocked", {"AMP_THREAD_ID": "worker"})
+        creation = self.responses[f"{REPO}/rulesets/16624666"]
+        immutable = self.responses[f"{REPO}/rulesets/99"]
+        for obj, key, value in (
+            (creation, "current_user_can_bypass", "never"),
+            (creation, "bypass_actors", [{"actor_type": "OrganizationAdmin"}]),
+            (creation, "rules", [{"type": "creation"}, {"type": "deletion"}]),
+            (immutable, "bypass_actors", creation["bypass_actors"]),
+            (immutable, "rules", [{"type": "update"}]),
+            (self.responses["user"], "id", 1),
+            (self.responses, f"{REPO}/rulesets?includes_parents=true", [[]]),
+        ):
+            with self.subTest(key=key, value=value):
+                original = obj[key]
+                obj[key] = value
+                self.assertEqual(self.preflight("blocked")["tag_rules"]["status"], "blocked")
+                obj[key] = original
+        members = "orgs/annie-mei/teams/bot-release-signers/members"
+        self.responses[members].append([{"id": 2}])
+        self.preflight("blocked")
+        self.responses[members] = {"error": 403}
+        self.preflight("unknown")
+
     def test_tag_restrictions_apply_despite_admin_bypass_and_pagination(self):
-        self.responses[f"{REPO}/rulesets?includes_parents=true"] = [
-            [],
-            [{"id": 42, "target": "tag", "enforcement": "active"}],
-        ]
+        self.responses[f"{REPO}/rulesets?includes_parents=true"].append(
+            [{"id": 42, "target": "tag", "enforcement": "active"}]
+        )
         rule = {
             "id": 42,
             "conditions": {
