@@ -58,12 +58,15 @@ jobs:
               try:
                   dsn = urlsplit(raw_dsn.decode('ascii'))
                   host = dsn.hostname
-                  if dsn.scheme != 'https' or dsn.port not in (None, 443) or not dsn.username:
+                  path = dsn.path.strip('/')
+                  if not path or dsn.scheme != 'https' or dsn.port not in (None, 443) or not dsn.username:
                       destination = 'unexpected_format'
                   elif host not in ('o342888.ingest.us.sentry.io', 'o342888.ingest.sentry.io'):
                       destination = 'unexpected_host'
-                  elif dsn.path.rstrip('/') != '/4504373694889984':
+                  elif path.rsplit('/', 1)[-1] != '4504373694889984':
                       destination = 'unexpected_project'
+                  elif '/' in path:
+                      destination = 'unexpected_format'
                   else:
                       destination = 'expected'
               except ValueError:
