@@ -30,24 +30,50 @@ jobs:
           unset SSH_KEY
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i "$key" \
             -o 'ProxyCommand=./cloudflared access ssh --hostname %h --id "$TUNNEL_SERVICE_TOKEN_ID" --secret "$TUNNEL_SERVICE_TOKEN_SECRET"' \
-            -l "$REMOTE_USER" "$HOST" python3 - 2>/dev/null <<'PY' | grep -Ex '(active|bot_binary|project_match|recent_journal|same_process)=(yes|no)|destination=(unset|empty|unexpected_host|unexpected_project|unexpected_format|expected)|ingest_tls=(yes|no|skipped)|filter=(default|quiet|verbose|custom)|sampling=(zero|positive|invalid)'
+            -l "$REMOTE_USER" "$HOST" python3 - 2>/dev/null <<'PY' | grep -Ex '(active|bot_binary|project_match|recent_journal|same_process|wrapper|named_process|in_service)=(yes|no)|destination=(unset|empty|unexpected_host|unexpected_project|unexpected_format|expected)|ingest_tls=(yes|no|skipped)|filter=(default|quiet|verbose|custom)|sampling=(zero|positive|invalid)'
           import ctypes, math, socket, ssl, subprocess
           from urllib.parse import urlsplit
 
           def read(*args):
               return subprocess.check_output(['sudo', '-n', *args]).strip()
 
-          def pid():
-              return int(read('systemctl', 'show', 'annie-mei', '-p', 'MainPID', '--value'))
+          def service(field):
+              return read('systemctl', 'show', 'annie-mei', '-p', field, '--value')
 
           def report(name, value):
               print(name + '=' + ('yes' if value else 'no'), flush=True)
 
-          process = pid()
-          report('active', process > 0 and read('systemctl', 'is-active', 'annie-mei') == b'active')
-          if process <= 0:
+          def bot_pid():
+              # A launcher can own MainPID. Only inspect the deployed executable
+              # within this service, never a similarly named process elsewhere.
+              group = service('ControlGroup')
+              if not group or group == b'/':
+                  raise SystemExit(1)
+              candidates = [int(row.split()[0]) for row in read('ps', '-eo', 'pid=,comm=').splitlines()
+                            if row.split(maxsplit=1)[1:] == [b'annie-mei']]
+              members = []
+              for candidate in candidates:
+                  for line in read('cat', f'/proc/{candidate}/cgroup').splitlines():
+                      _, controllers, path = line.split(b':', 2)
+                      if controllers in (b'', b'name=systemd') and (path == group or path.startswith(group + b'/')):
+                          members.append(candidate)
+                          break
+              deployed = read('stat', '-Lc', '%d:%i', '/opt/annie-mei/annie-mei')
+              bots = [p for p in members if read('stat', '-Lc', '%d:%i', f'/proc/{p}/exe') == deployed]
+              report('named_process', bool(candidates))
+              report('in_service', bool(members))
+              report('bot_binary', len(bots) == 1)
+              if len(bots) != 1:
+                  raise SystemExit(1)
+              return bots[0]
+
+          invocation = service('InvocationID')
+          active = service('ActiveState') == b'active'
+          report('active', active)
+          if not active or not invocation:
               raise SystemExit(1)
-          report('bot_binary', read('readlink', f'/proc/{process}/exe') == b'/opt/annie-mei/annie-mei')
+          process = bot_pid()
+          report('wrapper', process != int(service('MainPID')))
           env = dict(item.split(b'=', 1) for item in read('cat', f'/proc/{process}/environ').split(b'\0') if b'=' in item)
           raw_dsn = env.get(b'SENTRY_DSN')
           if raw_dsn is None:
@@ -101,5 +127,8 @@ jobs:
                           report('ingest_tls', True)
               except OSError:
                   report('ingest_tls', False)
-          report('same_process', pid() == process)
+          same = process == bot_pid() and invocation == service('InvocationID')
+          report('same_process', same)
+          if not same:
+              raise SystemExit(1)
           PY
