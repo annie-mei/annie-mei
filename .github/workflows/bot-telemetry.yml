@@ -1,0 +1,69 @@
+name: Inspect bot telemetry
+
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  inspect:
+    if: github.ref == 'refs/heads/main' && github.repository == 'annie-mei/annie-mei'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install pinned Cloudflare client
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o cloudflared
+          echo '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  cloudflared' | sha256sum -c -
+          chmod 700 cloudflared
+      - name: Read service and delivery indicators only
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          HOST: ${{ secrets.CF_TUNNEL_SSH_HOSTNAME }}
+          REMOTE_USER: ${{ secrets.ORACLE_USER }}
+          SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$key"
+          unset SSH_KEY
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i "$key" \
+            -o 'ProxyCommand=./cloudflared access ssh --hostname %h --id "$TUNNEL_SERVICE_TOKEN_ID" --secret "$TUNNEL_SERVICE_TOKEN_SECRET"' \
+            -l "$REMOTE_USER" "$HOST" python3 - 2>/dev/null <<'PY' | grep -Ex '(active|project_match|ingest_tls|recent_journal|same_process)=(yes|no)|(filter|sampling)=(default|quiet|verbose|custom|zero|positive|invalid)'
+          import math, socket, ssl, subprocess
+          from urllib.parse import urlsplit
+
+          def read(*args):
+              return subprocess.check_output(['sudo', '-n', *args]).strip()
+
+          def pid():
+              return int(read('systemctl', 'show', 'annie-mei', '-p', 'MainPID', '--value'))
+
+          def report(name, value):
+              print(name + '=' + ('yes' if value else 'no'), flush=True)
+
+          process = pid()
+          report('active', process > 0 and read('systemctl', 'is-active', 'annie-mei') == b'active')
+          if process <= 0:
+              raise SystemExit(1)
+          env = dict(item.split(b'=', 1) for item in read('cat', f'/proc/{process}/environ').split(b'\0') if b'=' in item)
+          dsn = urlsplit(env.get(b'SENTRY_DSN', b'').decode('ascii', 'replace'))
+          host = 'o342888.ingest.us.sentry.io'
+          report('project_match', dsn.scheme == 'https' and dsn.hostname in (host, 'o342888.ingest.sentry.io') and dsn.path == '/4504373694889984' and bool(dsn.username))
+          level = env.get(b'RUST_LOG', b'').lower()
+          print('filter=' + ('default' if not level else 'quiet' if level in (b'off', b'error', b'warn') else 'verbose' if level in (b'info', b'debug', b'trace', b'info,serenity=warn') else 'custom'))
+          try:
+              rate = float(env.get(b'SENTRY_TRACES_SAMPLE_RATE', b'0'))
+              print('sampling=' + ('invalid' if not math.isfinite(rate) else 'positive' if rate > 0 else 'zero'))
+          except ValueError:
+              print('sampling=invalid')
+          report('recent_journal', bool(read('journalctl', '-q', '-u', 'annie-mei', '--since=-30min', '-n1', '--no-pager', '-o', 'cat')))
+          try:
+              with socket.create_connection((host, 443), timeout=5) as sock:
+                  with ssl.create_default_context().wrap_socket(sock, server_hostname=host):
+                      report('ingest_tls', True)
+          except OSError:
+              report('ingest_tls', False)
+          report('same_process', pid() == process)
+          PY
