@@ -31,7 +31,7 @@ jobs:
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i "$key" \
             -o 'ProxyCommand=./cloudflared access ssh --hostname %h --id "$TUNNEL_SERVICE_TOKEN_ID" --secret "$TUNNEL_SERVICE_TOKEN_SECRET"' \
             -l "$REMOTE_USER" "$HOST" python3 - 2>/dev/null <<'PY' | grep -Ex '(active|bot_binary|project_match|recent_journal|same_process|wrapper|named_process|in_service)=(yes|no)|destination=(unset|empty|unexpected_host|unexpected_project|unexpected_format|expected)|ingest_tls=(yes|no|skipped)|filter=(default|quiet|verbose|custom)|sampling=(zero|positive|invalid)'
-          import ctypes, math, socket, ssl, subprocess
+          import ctypes, math, os, socket, ssl, subprocess
           from urllib.parse import urlsplit
 
           def read(*args):
@@ -51,15 +51,24 @@ jobs:
                   raise SystemExit(1)
               candidates = [int(row.split()[0]) for row in read('ps', '-eo', 'pid=,comm=').splitlines()
                             if row.split(maxsplit=1)[1:] == [b'annie-mei']]
-              members = []
-              for candidate in candidates:
-                  for line in read('cat', f'/proc/{candidate}/cgroup').splitlines():
-                      _, controllers, path = line.split(b':', 2)
-                      if controllers in (b'', b'name=systemd') and (path == group or path.startswith(group + b'/')):
-                          members.append(candidate)
-                          break
               deployed = read('stat', '-Lc', '%d:%i', '/opt/annie-mei/annie-mei')
-              bots = [p for p in members if read('stat', '-Lc', '%d:%i', f'/proc/{p}/exe') == deployed]
+              members, bots = [], []
+              for candidate in candidates:
+                  try:
+                      for line in read('cat', f'/proc/{candidate}/cgroup').splitlines():
+                          _, controllers, path = line.split(b':', 2)
+                          if controllers in (b'', b'name=systemd') and (path == group or path.startswith(group + b'/')):
+                              if read('stat', '-Lc', '%d:%i', f'/proc/{candidate}/exe') == deployed:
+                                  bots.append(candidate)
+                              members.append(candidate)
+                              break
+                  except subprocess.CalledProcessError:
+                      # Signal zero checks existence without delivering a signal.
+                      try:
+                          os.kill(candidate, 0)
+                      except ProcessLookupError:
+                          continue
+                      raise
               report('named_process', bool(candidates))
               report('in_service', bool(members))
               report('bot_binary', len(bots) == 1)
