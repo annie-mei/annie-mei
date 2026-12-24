@@ -30,7 +30,7 @@ jobs:
           unset SSH_KEY
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i "$key" \
             -o 'ProxyCommand=./cloudflared access ssh --hostname %h --id "$TUNNEL_SERVICE_TOKEN_ID" --secret "$TUNNEL_SERVICE_TOKEN_SECRET"' \
-            -l "$REMOTE_USER" "$HOST" python3 - 2>/dev/null <<'PY' | grep -Ex '(active|project_match|recent_journal|same_process)=(yes|no)|ingest_tls=(yes|no|skipped)|filter=(default|quiet|verbose|custom)|sampling=(zero|positive|invalid)'
+            -l "$REMOTE_USER" "$HOST" python3 - 2>/dev/null <<'PY' | grep -Ex '(active|bot_binary|project_match|recent_journal|same_process)=(yes|no)|destination=(unset|empty|unexpected_host|unexpected_project|unexpected_format|expected)|ingest_tls=(yes|no|skipped)|filter=(default|quiet|verbose|custom)|sampling=(zero|positive|invalid)'
           import ctypes, math, socket, ssl, subprocess
           from urllib.parse import urlsplit
 
@@ -47,12 +47,32 @@ jobs:
           report('active', process > 0 and read('systemctl', 'is-active', 'annie-mei') == b'active')
           if process <= 0:
               raise SystemExit(1)
+          report('bot_binary', read('readlink', f'/proc/{process}/exe') == b'/opt/annie-mei/annie-mei')
           env = dict(item.split(b'=', 1) for item in read('cat', f'/proc/{process}/environ').split(b'\0') if b'=' in item)
-          dsn = urlsplit(env.get(b'SENTRY_DSN', b'').decode('ascii', 'replace'))
-          host = dsn.hostname
-          matches = (dsn.scheme == 'https' and dsn.port in (None, 443)
-                     and host in ('o342888.ingest.us.sentry.io', 'o342888.ingest.sentry.io')
-                     and dsn.path == '/4504373694889984' and bool(dsn.username))
+          raw_dsn = env.get(b'SENTRY_DSN')
+          if raw_dsn is None:
+              destination = 'unset'
+          elif not raw_dsn.strip():
+              destination = 'empty'
+          else:
+              try:
+                  dsn = urlsplit(raw_dsn.decode('ascii'))
+                  host = dsn.hostname
+                  path = dsn.path.strip('/')
+                  if not path or dsn.scheme != 'https' or dsn.port not in (None, 443) or not dsn.username:
+                      destination = 'unexpected_format'
+                  elif host not in ('o342888.ingest.us.sentry.io', 'o342888.ingest.sentry.io'):
+                      destination = 'unexpected_host'
+                  elif path.rsplit('/', 1)[-1] != '4504373694889984':
+                      destination = 'unexpected_project'
+                  elif '/' in path:
+                      destination = 'unexpected_format'
+                  else:
+                      destination = 'expected'
+              except ValueError:
+                  destination = 'unexpected_format'
+          print('destination=' + destination)
+          matches = destination == 'expected'
           report('project_match', matches)
           level = env.get(b'RUST_LOG', b'').lower()
           if b'RUST_LOG' not in env:
