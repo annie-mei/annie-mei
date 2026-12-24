@@ -83,7 +83,7 @@ def matches(patterns, tag):
     return False
 
 
-def release_actor(rule, approved):
+def release_actor(rule):
     # The thread ID prevents accidental worker dispatch. GitHub enforces account
     # membership, and the separate signing probe proves possession of the key.
     if (
@@ -91,7 +91,6 @@ def release_actor(rule, approved):
         or rule["rules"] != [{"type": "creation"}]
         or rule.get("current_user_can_bypass") != "always"
         or os.getenv("AMP_THREAD_ID") != COS_THREAD
-        or approved != [ORB_KEY]
     ):
         return False
     team = "orgs/annie-mei/teams/bot-release-signers"
@@ -106,7 +105,7 @@ def release_actor(rule, approved):
     )
 
 
-def check_rules(tag, approved):
+def check_rules(tag):
     restricted = []
     unknowns = []
     authorized = immutable = False
@@ -124,7 +123,7 @@ def check_rules(tag, approved):
                 continue
             types = {entry["type"] for entry in rule["rules"]}
             if "creation" in types:
-                if release_actor(rule, approved):
+                if release_actor(rule):
                     authorized = True
                 else:
                     restricted.append(rule["id"])
@@ -253,17 +252,15 @@ def main():
         "--approved-key",
         action="append",
         required=True,
-        help="Owner-approved SSH SHA256 fingerprint; repeatable",
+        help="Supply the pinned CoS Orb SSH fingerprint exactly once",
     )
     args = parser.parse_args()
     if not re.fullmatch(r"v\d+\.\d+\.\d+", args.tag) or not re.fullmatch(
         r"[0-9a-f]{40}", args.commit
     ):
         parser.error("Use a vX.Y.Z tag and a full lowercase commit SHA")
-    if any(
-        not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", key) for key in args.approved_key
-    ):
-        parser.error("Approved keys must be SHA256 SSH fingerprints")
+    if args.approved_key != [ORB_KEY]:
+        parser.error("--approved-key must be the pinned CoS Orb fingerprint exactly once")
 
     checks = []
 
@@ -385,7 +382,7 @@ def main():
 
     if check("source", source):
         if check("new_tag", new_tag) and check(
-            "tag_rules", lambda: check_rules(args.tag, args.approved_key)
+            "tag_rules", lambda: check_rules(args.tag)
         ):
             check(
                 "tag_signing",
