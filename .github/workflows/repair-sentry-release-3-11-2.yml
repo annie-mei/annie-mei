@@ -1,0 +1,273 @@
+name: Repair Sentry release 3.11.2
+
+on: workflow_dispatch
+
+permissions: {}
+
+concurrency:
+  group: repair-sentry-release-3-11-2
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'annie-mei/annie-mei'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Repair existing Sentry release metadata
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from datetime import datetime, timezone
+          import http.client
+          import json
+          import os
+          import ssl
+          import sys
+          from urllib.parse import quote
+
+          SENTRY_HOST = "sentry.io"
+          EXPECTED_ORG = "annie-mei"
+          EXPECTED_PROJECT = "annie-mei"
+          EXPECTED_VERSION = "annie-mei@3.11.2"
+          EXPECTED_RELEASE_ID = 2172441901
+          EXPECTED_REPOSITORY = "annie-mei/annie-mei"
+          PREVIOUS_COMMIT = "ad399f69b159cf9ab40ac3286dc61b11e2162635"
+          DEPLOYED_COMMIT = "0e04c43d9255578427dbc6008562b22b03a00fb3"
+          EXPECTED_COMMIT_COUNT = 20
+          DATE_RELEASED = "2026-12-25T21:30:09Z"
+          EXPECTED_DATE_RELEASED = datetime(2026, 12, 25, 21, 30, 9, tzinfo=timezone.utc)
+          MAX_RESPONSE_BYTES = 1024 * 1024
+          REQUEST_TIMEOUT_SECS = 30
+          RELEASE_PATH = (
+              f"/api/0/organizations/{quote(EXPECTED_ORG, safe='')}"
+              f"/releases/{quote(EXPECTED_VERSION, safe='')}/"
+          )
+
+
+          class RepairError(Exception):
+              def __init__(self, stage: str, reason: str, **details: object) -> None:
+                  super().__init__(f"{stage}:{reason}")
+                  self.stage = stage
+                  self.reason = reason
+                  self.details = details
+
+
+          def format_fields(fields: dict[str, object]) -> str:
+              return " ".join(f"{key}={value}" for key, value in fields.items())
+
+
+          def request_json(
+              method: str,
+              path: str,
+              payload: dict[str, object] | None,
+              *,
+              token: str,
+              stage: str,
+          ) -> dict[str, object]:
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/json",
+                  "User-Agent": "annie-mei-sentry-release-repair/1",
+              }
+              body: bytes | None = None
+              if payload is not None:
+                  body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+
+              conn = http.client.HTTPSConnection(
+                  SENTRY_HOST,
+                  443,
+                  timeout=REQUEST_TIMEOUT_SECS,
+                  context=ssl.create_default_context(),
+              )
+              try:
+                  conn.request(method, path, body=body, headers=headers)
+                  resp = conn.getresponse()
+                  if 300 <= resp.status < 400:
+                      raise RepairError(stage, "redirect_rejected", http_status=resp.status)
+                  if resp.status != 200:
+                      raise RepairError(stage, "http_error", http_status=resp.status)
+                  raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                  if len(raw) > MAX_RESPONSE_BYTES:
+                      raise RepairError(stage, "response_too_large")
+              except RepairError:
+                  raise
+              except (http.client.HTTPException, ssl.SSLError, TimeoutError, OSError) as exc:
+                  raise RepairError(stage, "network_error", error_type=type(exc).__name__) from None
+              finally:
+                  conn.close()
+
+              try:
+                  parsed = json.loads(raw.decode("utf-8"))
+              except (UnicodeDecodeError, ValueError):
+                  raise RepairError(stage, "invalid_json") from None
+              if not isinstance(parsed, dict):
+                  raise RepairError(stage, "invalid_json")
+              return parsed
+
+
+          def validate_target(data: dict[str, object], stage: str) -> None:
+              rid = data.get("id")
+              if isinstance(rid, bool) or rid not in (EXPECTED_RELEASE_ID, str(EXPECTED_RELEASE_ID)):
+                  raise RepairError(stage, "wrong_target", mismatch="id")
+              if data.get("version") != EXPECTED_VERSION:
+                  raise RepairError(stage, "wrong_target", mismatch="version")
+
+              projects = data.get("projects")
+              if (
+                  not isinstance(projects, list)
+                  or len(projects) != 1
+                  or not isinstance(projects[0], dict)
+                  or projects[0].get("slug") != EXPECTED_PROJECT
+              ):
+                  raise RepairError(stage, "wrong_target", mismatch="projects")
+
+              if "status" not in data or data["status"] != "open":
+                  raise RepairError(stage, "conflicting_state", mismatch="status")
+
+
+          def classify_date(data: dict[str, object]) -> str:
+              if "dateReleased" not in data:
+                  return "omitted"
+              raw = data["dateReleased"]
+              if raw is None:
+                  return "null"
+              if not isinstance(raw, str) or not raw or raw != raw.strip():
+                  return "conflict"
+              normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+              try:
+                  parsed = datetime.fromisoformat(normalized)
+              except ValueError:
+                  return "conflict"
+              if parsed.tzinfo is None:
+                  return "conflict"
+              return "expected" if parsed.astimezone(timezone.utc) == EXPECTED_DATE_RELEASED else "conflict"
+
+
+          def classify_commits(data: dict[str, object]) -> str:
+              if "commitCount" not in data or "lastCommit" not in data:
+                  return "omitted"
+              count = data["commitCount"]
+              last_commit = data["lastCommit"]
+              if isinstance(count, bool) or not isinstance(count, int):
+                  return "conflict"
+              if count == 0 and last_commit is None:
+                  return "null"
+              if (
+                  count == EXPECTED_COMMIT_COUNT
+                  and isinstance(last_commit, dict)
+                  and last_commit.get("id") == DEPLOYED_COMMIT
+                  and isinstance(last_commit.get("repository"), dict)
+                  and last_commit["repository"].get("name") == EXPECTED_REPOSITORY
+              ):
+                  return "expected"
+              return "conflict"
+
+
+          def repair_release(token: str) -> dict[str, object]:
+              if not isinstance(token, str) or not token or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in token):
+                  raise RepairError("init", "missing_or_invalid_token")
+
+              current = request_json("GET", RELEASE_PATH, None, token=token, stage="get")
+              validate_target(current, "get")
+              date_state = classify_date(current)
+              commit_state = classify_commits(current)
+
+              if (date_state, commit_state) == ("expected", "expected"):
+                  return {
+                      "status": "already_repaired",
+                      "release": EXPECTED_VERSION,
+                      "id": EXPECTED_RELEASE_ID,
+                      "commit_count": EXPECTED_COMMIT_COUNT,
+                      "last_commit": DEPLOYED_COMMIT,
+                      "date_released": DATE_RELEASED,
+                  }
+
+              if (date_state, commit_state) != ("null", "null"):
+                  raise RepairError(
+                      "validate",
+                      "conflicting_state",
+                      date_state=date_state,
+                      commit_state=commit_state,
+                  )
+
+              updated = request_json(
+                  "PUT",
+                  RELEASE_PATH,
+                  {
+                      "refs": [
+                          {
+                              "repository": EXPECTED_REPOSITORY,
+                              "commit": DEPLOYED_COMMIT,
+                              "previousCommit": PREVIOUS_COMMIT,
+                          }
+                      ],
+                      "dateReleased": DATE_RELEASED,
+                  },
+                  token=token,
+                  stage="put",
+              )
+              validate_target(updated, "verify")
+              post_date = classify_date(updated)
+              post_commits = classify_commits(updated)
+
+              if post_date == "expected" and post_commits == "expected":
+                  return {
+                      "status": "repaired",
+                      "release": EXPECTED_VERSION,
+                      "id": EXPECTED_RELEASE_ID,
+                      "commit_count": EXPECTED_COMMIT_COUNT,
+                      "last_commit": DEPLOYED_COMMIT,
+                      "date_released": DATE_RELEASED,
+                  }
+              if post_date == "expected" and post_commits == "null":
+                  return {
+                      "status": "pending",
+                      "release": EXPECTED_VERSION,
+                      "id": EXPECTED_RELEASE_ID,
+                      "commit_count": 0,
+                      "date_released": DATE_RELEASED,
+                  }
+              raise RepairError(
+                  "verify",
+                  "post_put_mismatch",
+                  date_state=post_date,
+                  commit_state=post_commits,
+              )
+
+
+          def main() -> int:
+              token = os.environ.pop("SENTRY_AUTH_TOKEN", "")
+              try:
+                  result = repair_release(token)
+              except RepairError as exc:
+                  print(
+                      format_fields({"status": "error", "stage": exc.stage, "reason": exc.reason, **exc.details}),
+                      file=sys.stderr,
+                      flush=True,
+                  )
+                  return 1
+              except Exception as exc:
+                  print(
+                      format_fields(
+                          {
+                              "status": "error",
+                              "stage": "internal",
+                              "reason": "unexpected_error",
+                              "error_type": type(exc).__name__,
+                          }
+                      ),
+                      file=sys.stderr,
+                      flush=True,
+                  )
+                  return 1
+              print(format_fields(result), flush=True)
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
