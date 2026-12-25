@@ -577,7 +577,9 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 and metadata.get("version") == dep["sentry_release"] and metadata.get("last_commit") == dep["commit"]):
             try:
                 released = parse_ts(metadata.get("date_released"), "date_released")
-                if parse_ts(dep["started_at"]) <= released <= observed_at:
+                # Preflight predates publication. A delayed event without started_at
+                # records ingestion time, which can be later than finalization.
+                if parse_ts(state["created_at"]) <= released <= observed_at:
                     verified_metadata = {k: metadata[k] for k in ("organization", "project", "version", "last_commit", "date_released")}
             except MonitorError:
                 pass  # Missing finalization must not mask a concurrent regression.
