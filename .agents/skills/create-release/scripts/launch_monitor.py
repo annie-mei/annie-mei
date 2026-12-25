@@ -352,6 +352,9 @@ def cmd_ingest_event(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             return {"action": "ingest-event", "disposition": "stale_superseded", "deployment_key": dep_key, "state_status": state["status"]}, 0
         changed = False
         for k in ("sentry_release_step", "sentry_symbols_step"):
+            # A later workflow summary cannot undo a failure found in the job log.
+            if k == "sentry_release_step" and dep.get(k) == "failure":
+                continue
             if k in ev and ev[k] is not None and ev[k] != dep.get(k):
                 dep[k] = ev[k]
                 changed = True
@@ -564,11 +567,25 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     baseline = state["predeploy"].get("sentry_baseline") or {}
     if base_eval["status"] != "ready":
         missing.append(f"Pre-deploy Sentry baseline is not ready ({base_eval['status']})")
-    if dep.get("sentry_release_step") == "failure":
-        missing.append("Workflow Sentry release step failed; release-scoped telemetry is unverified")
-
     source, src_blk = check_sentry_source(sample.get("source"), "observation")
     missing.extend(src_blk)
+    verified_metadata = None
+    if dep.get("sentry_release_step") == "failure":
+        metadata = sample.get("sentry_metadata")
+        if (source == "amp_sentry_mcp" and isinstance(metadata, dict)
+                and metadata.get("organization") == SENTRY_ORG and metadata.get("project") == SENTRY_PROJECT
+                and metadata.get("version") == dep["sentry_release"] and metadata.get("last_commit") == dep["commit"]):
+            try:
+                released = parse_ts(metadata.get("date_released"), "date_released")
+                # Preflight predates publication. A delayed event without started_at
+                # records ingestion time, which can be later than finalization.
+                if parse_ts(state["created_at"]) <= released <= observed_at:
+                    verified_metadata = {k: metadata[k] for k in ("organization", "project", "version", "last_commit", "date_released")}
+            except MonitorError:
+                pass  # Missing finalization must not mask a concurrent regression.
+        if not verified_metadata:
+            missing.append("Workflow Sentry release step failed; release-scoped telemetry is unverified")
+
     telemetry_ok = not src_blk and sample.get("telemetry_status") == "available"
     if sample.get("telemetry_status") != "available":
         missing.append(f"Sentry telemetry unavailable ({sample.get('telemetry_status')!r})")
@@ -666,6 +683,8 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     ev_out = {"verdict": verdict, "window_complete": window_done, "full_window_covered": full_cov, "covered_intervals": dep["covered_intervals"], "observed_at": fmt_ts(observed_at), "observation_deadline_at": fmt_ts(deadline), "remaining_seconds": max(0, int((deadline - observed_at).total_seconds())), "source": source, "traffic_comparison": traffic_cmp, "issues": issues, "missing_evidence": missing, "recovery": rec}
     dep["seen_observation_ids"].append(obs_id)
+    if verified_metadata:
+        ev_out["sentry_metadata"] = verified_metadata
     dep["observations"].append({"observation_id": obs_id, "evaluation": ev_out})
     state["updated_at"] = fmt_ts(observed_at)
     save_state(path, state)

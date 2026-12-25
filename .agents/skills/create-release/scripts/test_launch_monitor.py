@@ -159,6 +159,26 @@ class LaunchMonitorTests(unittest.TestCase):
         code, _ = self.cli("record-verification", payload=verification("v3.12.0"), now="2026-12-15T20:06:00Z")
         self.assertEqual(code, 0)
 
+    def test_metadata_repair_requires_independent_pinned_readback(self) -> None:
+        self.cli("init", payload=predeploy(), now="2026-12-15T20:00:00Z")
+        now = "2026-12-15T20:40:00Z"
+        for step in ("failure", "success"):
+            event = wf_event(step, run_id=200, commit=SHA_CAND, ref="v3.12.0", sentry_release_step=step)
+            del event["started_at"]  # Completion arrived after finalization.
+            self.assertEqual(self.cli("ingest-event", payload=event, now=now)[0], 0)
+        self.cli("record-verification", payload=verification("v3.12.0"), now=now)
+        metadata = {"organization": "annie-mei", "project": "annie-mei", "version": "annie-mei@3.12.0",
+                    "last_commit": SHA_CAND, "date_released": "2026-12-15T20:39:00Z"}
+        for i, evidence in enumerate([None, {**metadata, "last_commit": SHA_KG},
+                                      {**metadata, "date_released": "2026-12-15T19:59:00Z"},
+                                      {**metadata, "date_released": None}, metadata]):
+            sample = obs_sample(str(i), observed_at=now, window_start="2026-12-15T20:05:00Z",
+                                window_end="2026-12-15T20:35:00Z", sentry_metadata=evidence)
+            code, result = self.cli("observe", payload=sample, now=now)
+            expected = (0, "healthy") if evidence == metadata else (2, "unverified")
+            self.assertEqual((code, result["state_status"]), expected, result)
+        self.assertEqual(result["evaluation"]["sentry_metadata"], metadata)
+
     def test_future_sample_cannot_close_the_window(self) -> None:
         self.start_verified_launch()
         sample = obs_sample("early", observed_at="2026-12-15T20:35:00Z",
