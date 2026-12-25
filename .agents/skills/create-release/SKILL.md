@@ -105,9 +105,9 @@ disable signing/hooks, retry a failed Git operation, or relax a rule automatical
 5. Report repository, commit, version, tag, signer fingerprint, checks with their
    evidence/time, remaining unknowns, and current authorization. Overall preflight
    is `blocked` if any check fails, otherwise `unknown` if required evidence is
-   missing, otherwise `ready`. Stop for unresolved blockers/unknowns. The owner may
-   explicitly authorize proceeding with a named untestable capability; retain that
-   limitation in the report rather than relabeling it verified.
+   missing, otherwise `ready`. Apply the standing delivery decisions in `AGENTS.md`
+   to execution-only unknowns without asking again. Report them as untested until
+   execution. Stop for any other unresolved blocker or unknown.
 
 Permission to inspect is not permission to publish. Record authorization for tag
 push, release publication/edit, workflow dispatch, and production deployment from
@@ -205,6 +205,10 @@ Also verify:
   not proof of bot readiness)
 - Sentry release creation and symbol upload succeeded, including steps marked
   `continue-on-error`; disclose gaps rather than relying on the overall green run
+
+If commit association or finalization failed, keep `sentry_release_step: failure` on the original run. Under the standing grant, reconcile the pinned tag and commit range with Sentry before repairing only missing metadata. Stop on conflicting links. Use the reviewed metadata-only path, never a deployment rerun. Read back the release independently with `sentry.find_releases` through Amp, checking project membership, exact version, `lastCommit.id` and `dateReleased`.
+
+Re-run `observe` on the same deployment and original observation window with a new observation ID, current `observed_at`, `source: amp_sentry_mcp` and a `sentry_metadata` object containing `organization`, `project`, `version`, `last_commit` and `date_released` from that read. Keep the original telemetry counts and all other checks. Missing or mismatched evidence stays unverified.
 
 For factory deployments, complete the shared policy's smoke tests and 30-minute
 Sentry observation against the recorded baseline using
