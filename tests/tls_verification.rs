@@ -14,6 +14,7 @@ use serenity::model::gateway::GatewayIntents;
 use tracing::instrument;
 
 const PROBE_PORTS: &str = "ANNIE_TLS_PROBE_PORTS";
+const TEST_CA_FILE: &str = "ca.pem";
 
 const MOCK_SERVER_SCRIPT: &str = r#"
 import base64
@@ -263,8 +264,9 @@ impl Drop for MockTlsServer {
 }
 
 #[instrument(skip(args))]
-fn run_openssl(step: &str, args: &[&str]) {
+fn run_openssl(dir: &Path, step: &str, args: &[&str]) {
     let output = Command::new("openssl")
+        .current_dir(dir)
         .args(args)
         .output()
         .expect("invoke openssl CLI");
@@ -272,21 +274,11 @@ fn run_openssl(step: &str, args: &[&str]) {
 }
 
 #[instrument]
-fn generate_test_pki(
-    dir: &Path,
-) -> (
-    PathBuf,
-    PathBuf,
-    PathBuf,
-    PathBuf,
-    PathBuf,
-    PathBuf,
-    PathBuf,
-) {
-    let ca_key = dir.join("ca.key");
-    let ca_cert = dir.join("ca.pem");
+fn generate_test_pki(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let ca_key = "ca.key";
 
     run_openssl(
+        dir,
         "create test CA",
         &[
             "req",
@@ -295,9 +287,9 @@ fn generate_test_pki(
             "rsa:2048",
             "-nodes",
             "-keyout",
-            ca_key.to_str().unwrap(),
+            ca_key,
             "-out",
-            ca_cert.to_str().unwrap(),
+            TEST_CA_FILE,
             "-days",
             "1",
             "-subj",
@@ -310,12 +302,12 @@ fn generate_test_pki(
     );
 
     let make_leaf = |name: &str, san: &str| -> (PathBuf, PathBuf) {
-        let key = dir.join(format!("{name}.key"));
-        let csr = dir.join(format!("{name}.csr"));
-        let cert = dir.join(format!("{name}.pem"));
-        let ext = dir.join(format!("{name}.ext"));
+        let key = format!("{name}.key");
+        let csr = format!("{name}.csr");
+        let cert = format!("{name}.pem");
+        let ext = format!("{name}.ext");
         fs::write(
-            &ext,
+            dir.join(&ext),
             format!(
                 "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName={san}\n"
             ),
@@ -323,6 +315,7 @@ fn generate_test_pki(
         .expect("write leaf ext");
 
         run_openssl(
+            dir,
             "create test certificate request",
             &[
                 "req",
@@ -330,42 +323,44 @@ fn generate_test_pki(
                 "rsa:2048",
                 "-nodes",
                 "-keyout",
-                key.to_str().unwrap(),
+                &key,
                 "-out",
-                csr.to_str().unwrap(),
+                &csr,
                 "-subj",
                 "/CN=localhost",
             ],
         );
         run_openssl(
+            dir,
             "sign test certificate",
             &[
                 "x509",
                 "-req",
                 "-in",
-                csr.to_str().unwrap(),
+                &csr,
                 "-CA",
-                ca_cert.to_str().unwrap(),
+                TEST_CA_FILE,
                 "-CAkey",
-                ca_key.to_str().unwrap(),
+                ca_key,
                 "-CAcreateserial",
                 "-out",
-                cert.to_str().unwrap(),
+                &cert,
                 "-days",
                 "1",
                 "-extfile",
-                ext.to_str().unwrap(),
+                &ext,
             ],
         );
-        (cert, key)
+        (dir.join(cert), dir.join(key))
     };
 
     let (valid_cert, valid_key) = make_leaf("valid", "DNS:localhost,IP:127.0.0.1");
     let (wrong_host_cert, wrong_host_key) = make_leaf("wrong-host", "DNS:wrong-host.invalid");
 
-    let untrusted_key = dir.join("untrusted.key");
-    let untrusted_cert = dir.join("untrusted.pem");
+    let untrusted_key = "untrusted.key";
+    let untrusted_cert = "untrusted.pem";
     run_openssl(
+        dir,
         "create untrusted test certificate",
         &[
             "req",
@@ -374,9 +369,9 @@ fn generate_test_pki(
             "rsa:2048",
             "-nodes",
             "-keyout",
-            untrusted_key.to_str().unwrap(),
+            untrusted_key,
             "-out",
-            untrusted_cert.to_str().unwrap(),
+            untrusted_cert,
             "-days",
             "1",
             "-subj",
@@ -389,13 +384,12 @@ fn generate_test_pki(
     );
 
     (
-        ca_cert,
         valid_cert,
         valid_key,
         wrong_host_cert,
         wrong_host_key,
-        untrusted_cert,
-        untrusted_key,
+        dir.join(untrusted_cert),
+        dir.join(untrusted_key),
     )
 }
 
@@ -403,7 +397,7 @@ fn generate_test_pki(
 #[instrument]
 fn serenity_native_tls_verifies_certificates_hostnames_rest_and_gateway() {
     let dir = TempDir::new("annie-mei-tls-verify");
-    let (ca, valid_cert, valid_key, wrong_host_cert, wrong_host_key, untrusted_cert, untrusted_key) =
+    let (valid_cert, valid_key, wrong_host_cert, wrong_host_key, untrusted_cert, untrusted_key) =
         generate_test_pki(&dir.path);
 
     for (case, cert, key, trusted) in [
@@ -437,9 +431,11 @@ fn serenity_native_tls_verifies_certificates_hostnames_rest_and_gateway() {
         });
         let ports = (rest.port, rejected_rest.as_ref().map(|server| server.port));
         let output = Command::new(env::current_exe().expect("resolve current test binary"))
+            // The Rust OpenSSL bindings require UTF-8 for these certificate paths.
+            .current_dir(&dir.path)
             .args(["--exact", "serenity_native_tls_probe_child", "--ignored"])
-            .env("SSL_CERT_FILE", &ca)
-            .env("SSL_CERT_DIR", &dir.path)
+            .env("SSL_CERT_FILE", TEST_CA_FILE)
+            .env("SSL_CERT_DIR", ".")
             .env(
                 PROBE_PORTS,
                 serde_json::to_string(&ports).expect("encode probe ports"),
