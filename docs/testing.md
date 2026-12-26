@@ -31,6 +31,12 @@ The complete repository suite remains:
 cargo test --all-features
 ```
 
+On Linux, the full suite includes a Serenity TLS test. Install `python3` with
+SSL support and the OpenSSL CLI (1.1.1 or newer, with `openssl req -addext`)
+to run this test. It uses loopback servers and synthetic certificates and
+does not need Discord credentials. To run it alone, use
+`cargo test --locked --test tls_verification`.
+
 ## Live Discord smoke test
 
 Use this only when a change needs confirmation across Discord's real Gateway,
