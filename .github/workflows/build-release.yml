@@ -40,7 +40,7 @@ jobs:
   build:
     name: Build release binary
     runs-on: blacksmith-4vcpu-ubuntu-2404-arm
-    container: rust:1-bullseye
+    container: oraclelinux:9
     outputs:
       is_release: ${{ steps.release-meta.outputs.is_release }}
       tag_name: ${{ steps.release-meta.outputs.tag_name }}
@@ -50,11 +50,19 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
+      - name: Install Git and CA certificates
+        run: |
+          dnf install -y --setopt=install_weak_deps=False git ca-certificates
+          dnf clean all
       - name: Checkout
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
           fetch-depth: 0
+      - name: Verify Git checkout ownership
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse --verify HEAD
       - name: Determine release metadata
         id: release-meta
         shell: bash
@@ -134,23 +142,67 @@ jobs:
           echo "rollback_image_sha256=${rollback_image_sha256}" >> "$GITHUB_OUTPUT"
       - name: Install Rust
         if: steps.release-meta.outputs.operation != 'rollback'
+        env:
+          RUSTUP_INIT_URL: https://static.rust-lang.org/rustup/archive/1.29.4/aarch64-unknown-linux-gnu/rustup-init
+          RUSTUP_INIT_SHA256: 62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
         run: |
+          set -euo pipefail
           toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2 }' rust-toolchain.toml)"
-          rustup toolchain install "$toolchain" --profile minimal
+          rustup_dir="$(mktemp -d)"
+          trap 'rm -f -- "$rustup_dir/rustup-init"; rmdir -- "$rustup_dir"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "$RUSTUP_INIT_URL" -o "$rustup_dir/rustup-init"
+          printf '%s  %s\n' "$RUSTUP_INIT_SHA256" "$rustup_dir/rustup-init" | sha256sum --check --strict
+          chmod +x "$rustup_dir/rustup-init"
+          "$rustup_dir/rustup-init" -y --profile minimal --default-toolchain "$toolchain" --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" --version | tee /dev/stderr | grep -Fq " ${toolchain} "
+          "$HOME/.cargo/bin/cargo" --version
       - name: Install dependencies
         if: steps.release-meta.outputs.operation != 'rollback'
-        run: apt-get update && apt-get install -y libpq-dev
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc binutils pkgconf-pkg-config openssl-devel
+          dnf clean all
       - name: Cache
         if: steps.release-meta.outputs.operation != 'rollback'
         uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: "true"
-          prefix-key: "annie-mei"
-          shared-key: "cargo-release"
+          prefix-key: "annie-mei-ol9"
+          shared-key: "cargo-release-ol9"
           save-if: ${{ steps.release-meta.outputs.is_release != 'true' }}
       - name: Build
         if: steps.release-meta.outputs.operation != 'rollback'
-        run: cargo build --release
+        run: cargo build --release --locked
+      - name: Verify OL9 linkage and startup
+        if: steps.release-meta.outputs.operation != 'rollback'
+        run: |
+          set -euo pipefail
+          ldd_output="$(ldd target/release/annie-mei)"
+          printf '%s\n' "$ldd_output"
+          if printf '%s\n' "$ldd_output" | grep -Fq "not found"; then
+            echo "::error::Missing shared library in OL9 release binary"
+            exit 1
+          fi
+          # A manual build can select a revision that still uses Serenity's Rustls backend.
+          serenity_features="$(cargo tree --locked --edges normal,build,features --invert serenity --prefix none)"
+          if grep -Fxq 'serenity feature "native_tls_backend"' <<< "$serenity_features"; then
+            if ! grep -Eq '^[[:space:]]*libssl\.so\.3[[:space:]]' <<< "$ldd_output" ||
+               ! grep -Eq '^[[:space:]]*libcrypto\.so\.3[[:space:]]' <<< "$ldd_output"; then
+              echo "::error::Expected OpenSSL 3 linkage (libssl.so.3 and libcrypto.so.3)"
+              exit 1
+            fi
+          fi
+          if printf '%s\n' "$ldd_output" | grep -Eq "libssl\.so\.1\.1|libcrypto\.so\.1\.1"; then
+            echo "::error::Unexpected OpenSSL 1.1 linkage in OL9 release binary"
+            exit 1
+          fi
+          expected_version="annie-mei $(awk -F'"' '/^[[:space:]]*version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          actual_version="$(./target/release/annie-mei --version)"
+          if [[ "$actual_version" != "$expected_version" ]]; then
+            echo "::error::Unexpected binary version '${actual_version}'; expected '${expected_version}'"
+            exit 1
+          fi
       - name: Install sentry-cli
         if: steps.release-meta.outputs.is_release == 'true' && steps.release-meta.outputs.operation != 'rollback'
         env:
