@@ -1,6 +1,6 @@
 [package]
 name = "annie-mei"
-version = "3.11.2"
+version = "3.11.3"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.97.1"
@@ -53,7 +53,7 @@ serenity = { version = "0.12", default-features = false, features = [
   "client",
   "gateway",
   "model",
-  "rustls_backend",
+  "native_tls_backend",
 ] }
 sha2 = "0.11"
 strum = { version = "0.28.0", features = ["derive"] }
