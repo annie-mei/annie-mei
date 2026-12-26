@@ -25,7 +25,7 @@ jobs:
           toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2 }' rust-toolchain.toml)"
           rustup toolchain install "$toolchain" --profile minimal
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libpq-dev
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev pkg-config libssl-dev
       - name: Cache
         uses: Swatinem/rust-cache@v2.9.3
         with:

@@ -1,0 +1,123 @@
+name: Verify OL9 ARM64 release build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "src/**"
+      - "tests/tls_verification.rs"
+      - "tests/discord_plumbing.rs"
+      - ".github/workflows/build-release.yml"
+      - ".github/workflows/ol9-release-verify.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-ol9-arm64:
+    name: Build and test on OL9 ARM64
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
+    container: oraclelinux:9
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Install Git and CA certificates
+        run: |
+          dnf install -y --setopt=install_weak_deps=False git ca-certificates
+          dnf clean all
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Verify Git checkout ownership
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse --verify HEAD
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2 }' rust-toolchain.toml)"
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$toolchain" --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" --version | tee /dev/stderr | grep -Fq " ${toolchain} "
+          "$HOME/.cargo/bin/cargo" --version
+      - name: Install build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc binutils pkgconf-pkg-config openssl-devel openssl
+          dnf clean all
+      - name: Cache
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          cache-on-failure: "true"
+          prefix-key: "annie-mei-ol9-pr"
+          shared-key: "cargo-release-ol9"
+          save-if: false
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Run OL9 TLS and Discord plumbing tests
+        run: cargo test --locked --test tls_verification --test discord_plumbing
+      - name: Strip binary and record expected version
+        run: |
+          set -euo pipefail
+          strip target/release/annie-mei
+          cp target/release/annie-mei ./annie-mei
+          version="$(awk -F'"' '/^[[:space:]]*version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          printf 'annie-mei %s\n' "$version" > ./expected-version.txt
+      - name: Upload OL9 verification artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: annie-mei-ol9-verify-arm64
+          retention-days: 1
+          path: |
+            annie-mei
+            expected-version.txt
+
+  verify-ol9-runtime:
+    name: Verify binary in clean OL9 runtime
+    needs: build-ol9-arm64
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
+    container: oraclelinux:9
+    steps:
+      - name: Download OL9 verification artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: annie-mei-ol9-verify-arm64
+      - name: Verify shared libraries, startup, and CA bundle in clean OL9
+        run: |
+          set -euo pipefail
+          chmod +x ./annie-mei
+          ldd_output="$(ldd ./annie-mei)"
+          printf '%s\n' "$ldd_output"
+          if printf '%s\n' "$ldd_output" | grep -Fq "not found"; then
+            echo "::error::Missing shared library in clean OL9 runtime"
+            exit 1
+          fi
+          if ! printf '%s\n' "$ldd_output" | grep -Fq "libssl.so.3" || ! printf '%s\n' "$ldd_output" | grep -Fq "libcrypto.so.3"; then
+            echo "::error::Expected OpenSSL 3 linkage (libssl.so.3 and libcrypto.so.3) in clean OL9 runtime"
+            exit 1
+          fi
+          if printf '%s\n' "$ldd_output" | grep -Eq "libssl\.so\.1\.1|libcrypto\.so\.1\.1"; then
+            echo "::error::Unexpected OpenSSL 1.1 linkage in clean OL9 runtime"
+            exit 1
+          fi
+
+          expected_version="$(cat ./expected-version.txt)"
+          actual_version="$(./annie-mei --version)"
+          printf 'version=%s\n' "$actual_version"
+          if [[ "$actual_version" != "$expected_version" ]]; then
+            echo "::error::Unexpected version '${actual_version}'; expected '${expected_version}'"
+            exit 1
+          fi
+
+          hash_output="$(USERID_HASH_SALT=ol9-runtime-verify ./annie-mei hash 123456789012345678)"
+          if [[ ! "$hash_output" =~ ^[0-9a-f]{16,64}$ ]]; then
+            echo "::error::Unexpected hash CLI output '${hash_output}'"
+            exit 1
+          fi
+
+          test -r /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+          test -r /etc/pki/tls/certs/ca-bundle.crt
+          echo "Clean OL9 ARM64 runtime verification passed"
