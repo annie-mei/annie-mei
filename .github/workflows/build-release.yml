@@ -142,11 +142,18 @@ jobs:
           echo "rollback_image_sha256=${rollback_image_sha256}" >> "$GITHUB_OUTPUT"
       - name: Install Rust
         if: steps.release-meta.outputs.operation != 'rollback'
+        env:
+          RUSTUP_INIT_URL: https://static.rust-lang.org/rustup/archive/1.29.4/aarch64-unknown-linux-gnu/rustup-init
+          RUSTUP_INIT_SHA256: 62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
         run: |
           set -euo pipefail
           toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2 }' rust-toolchain.toml)"
-          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain "$toolchain" --no-modify-path
+          rustup_dir="$(mktemp -d)"
+          trap 'rm -f -- "$rustup_dir/rustup-init"; rmdir -- "$rustup_dir"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "$RUSTUP_INIT_URL" -o "$rustup_dir/rustup-init"
+          printf '%s  %s\n' "$RUSTUP_INIT_SHA256" "$rustup_dir/rustup-init" | sha256sum --check --strict
+          chmod +x "$rustup_dir/rustup-init"
+          "$rustup_dir/rustup-init" -y --profile minimal --default-toolchain "$toolchain" --no-modify-path
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustc" --version | tee /dev/stderr | grep -Fq " ${toolchain} "
           "$HOME/.cargo/bin/cargo" --version
@@ -177,9 +184,14 @@ jobs:
             echo "::error::Missing shared library in OL9 release binary"
             exit 1
           fi
-          if ! printf '%s\n' "$ldd_output" | grep -Fq "libssl.so.3" || ! printf '%s\n' "$ldd_output" | grep -Fq "libcrypto.so.3"; then
-            echo "::error::Expected OpenSSL 3 linkage (libssl.so.3 and libcrypto.so.3)"
-            exit 1
+          # A manual build can select a revision that still uses Serenity's Rustls backend.
+          serenity_features="$(cargo tree --locked --edges normal,build,features --invert serenity --prefix none)"
+          if grep -Fxq 'serenity feature "native_tls_backend"' <<< "$serenity_features"; then
+            if ! grep -Eq '^[[:space:]]*libssl\.so\.3[[:space:]]' <<< "$ldd_output" ||
+               ! grep -Eq '^[[:space:]]*libcrypto\.so\.3[[:space:]]' <<< "$ldd_output"; then
+              echo "::error::Expected OpenSSL 3 linkage (libssl.so.3 and libcrypto.so.3)"
+              exit 1
+            fi
           fi
           if printf '%s\n' "$ldd_output" | grep -Eq "libssl\.so\.1\.1|libcrypto\.so\.1\.1"; then
             echo "::error::Unexpected OpenSSL 1.1 linkage in OL9 release binary"

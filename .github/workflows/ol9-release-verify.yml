@@ -35,11 +35,18 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git rev-parse --verify HEAD
       - name: Install Rust
+        env:
+          RUSTUP_INIT_URL: https://static.rust-lang.org/rustup/archive/1.29.4/aarch64-unknown-linux-gnu/rustup-init
+          RUSTUP_INIT_SHA256: 62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
         run: |
           set -euo pipefail
           toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2 }' rust-toolchain.toml)"
-          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain "$toolchain" --no-modify-path
+          rustup_dir="$(mktemp -d)"
+          trap 'rm -f -- "$rustup_dir/rustup-init"; rmdir -- "$rustup_dir"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "$RUSTUP_INIT_URL" -o "$rustup_dir/rustup-init"
+          printf '%s  %s\n' "$RUSTUP_INIT_SHA256" "$rustup_dir/rustup-init" | sha256sum --check --strict
+          chmod +x "$rustup_dir/rustup-init"
+          "$rustup_dir/rustup-init" -y --profile minimal --default-toolchain "$toolchain" --no-modify-path
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustc" --version | tee /dev/stderr | grep -Fq " ${toolchain} "
           "$HOME/.cargo/bin/cargo" --version
@@ -48,13 +55,7 @@ jobs:
           dnf install -y --setopt=install_weak_deps=False \
             gcc binutils pkgconf-pkg-config openssl-devel openssl
           dnf clean all
-      - name: Cache
-        uses: Swatinem/rust-cache@v2.9.3
-        with:
-          cache-on-failure: "true"
-          prefix-key: "annie-mei-ol9-pr"
-          shared-key: "cargo-release-ol9"
-          save-if: false
+      # Keep PR builds independent of release caches.
       - name: Build release binary
         run: cargo build --release --locked
       - name: Run OL9 TLS and Discord plumbing tests

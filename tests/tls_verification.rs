@@ -1,6 +1,9 @@
+#![cfg(target_os = "linux")]
+
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,6 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serenity::client::ClientBuilder;
 use serenity::http::HttpBuilder;
 use serenity::model::gateway::GatewayIntents;
+use tracing::instrument;
+
+const PROBE_PORTS: &str = "ANNIE_TLS_PROBE_PORTS";
 
 const MOCK_SERVER_SCRIPT: &str = r#"
 import base64
@@ -183,22 +189,23 @@ struct TempDir {
 }
 
 impl TempDir {
+    #[instrument]
     fn new(prefix: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock should be after unix epoch")
             .as_nanos();
         let path = env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp test directory");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("create private test directory");
         Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
     }
 }
 
 impl Drop for TempDir {
+    #[instrument(skip(self))]
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -211,16 +218,10 @@ struct MockTlsServer {
 }
 
 impl MockTlsServer {
-    fn start(
-        script_path: &Path,
-        mode: &str,
-        cert: &Path,
-        key: &Path,
-        gw_url: &str,
-        events_path: PathBuf,
-    ) -> Self {
+    #[instrument(skip(cert, key))]
+    fn start(mode: &str, cert: &Path, key: &Path, gw_url: &str, events_path: PathBuf) -> Self {
         let mut child = Command::new("python3")
-            .arg(script_path)
+            .args(["-I", "-c", MOCK_SERVER_SCRIPT])
             .arg(mode)
             .arg(cert)
             .arg(key)
@@ -232,13 +233,11 @@ impl MockTlsServer {
             .expect("spawn python3 TLS mock server");
 
         let stdout = child.stdout.take().expect("capture mock server stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut port_line = String::new();
-        reader
-            .read_line(&mut port_line)
-            .expect("read mock server port");
-        let port: u16 = port_line
-            .trim()
+        let port = BufReader::new(stdout)
+            .lines()
+            .next()
+            .expect("mock server should report its port")
+            .expect("read mock server port")
             .parse()
             .expect("mock server should print a valid TCP port");
 
@@ -249,32 +248,30 @@ impl MockTlsServer {
         }
     }
 
+    #[instrument(skip(self))]
     fn events(&self) -> String {
         fs::read_to_string(&self.events_path).unwrap_or_default()
     }
 }
 
 impl Drop for MockTlsServer {
+    #[instrument(skip(self))]
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-fn run_openssl(args: &[&str]) {
+#[instrument(skip(args))]
+fn run_openssl(step: &str, args: &[&str]) {
     let output = Command::new("openssl")
         .args(args)
         .output()
         .expect("invoke openssl CLI");
-    assert!(
-        output.status.success(),
-        "openssl {:?} failed:\nstdout: {}\nstderr: {}",
-        args,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    assert!(output.status.success(), "OpenSSL failed to {step}");
 }
 
+#[instrument]
 fn generate_test_pki(
     dir: &Path,
 ) -> (
@@ -289,25 +286,28 @@ fn generate_test_pki(
     let ca_key = dir.join("ca.key");
     let ca_cert = dir.join("ca.pem");
 
-    run_openssl(&[
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-keyout",
-        ca_key.to_str().unwrap(),
-        "-out",
-        ca_cert.to_str().unwrap(),
-        "-days",
-        "1",
-        "-subj",
-        "/CN=AnnieMeiTestRootCA",
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
-        "-addext",
-        "keyUsage=critical,keyCertSign,cRLSign",
-    ]);
+    run_openssl(
+        "create test CA",
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=AnnieMeiTestRootCA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+    );
 
     let make_leaf = |name: &str, san: &str| -> (PathBuf, PathBuf) {
         let key = dir.join(format!("{name}.key"));
@@ -322,35 +322,41 @@ fn generate_test_pki(
         )
         .expect("write leaf ext");
 
-        run_openssl(&[
-            "req",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            key.to_str().unwrap(),
-            "-out",
-            csr.to_str().unwrap(),
-            "-subj",
-            "/CN=localhost",
-        ]);
-        run_openssl(&[
-            "x509",
-            "-req",
-            "-in",
-            csr.to_str().unwrap(),
-            "-CA",
-            ca_cert.to_str().unwrap(),
-            "-CAkey",
-            ca_key.to_str().unwrap(),
-            "-CAcreateserial",
-            "-out",
-            cert.to_str().unwrap(),
-            "-days",
-            "1",
-            "-extfile",
-            ext.to_str().unwrap(),
-        ]);
+        run_openssl(
+            "create test certificate request",
+            &[
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                csr.to_str().unwrap(),
+                "-subj",
+                "/CN=localhost",
+            ],
+        );
+        run_openssl(
+            "sign test certificate",
+            &[
+                "x509",
+                "-req",
+                "-in",
+                csr.to_str().unwrap(),
+                "-CA",
+                ca_cert.to_str().unwrap(),
+                "-CAkey",
+                ca_key.to_str().unwrap(),
+                "-CAcreateserial",
+                "-out",
+                cert.to_str().unwrap(),
+                "-days",
+                "1",
+                "-extfile",
+                ext.to_str().unwrap(),
+            ],
+        );
         (cert, key)
     };
 
@@ -359,25 +365,28 @@ fn generate_test_pki(
 
     let untrusted_key = dir.join("untrusted.key");
     let untrusted_cert = dir.join("untrusted.pem");
-    run_openssl(&[
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-keyout",
-        untrusted_key.to_str().unwrap(),
-        "-out",
-        untrusted_cert.to_str().unwrap(),
-        "-days",
-        "1",
-        "-subj",
-        "/CN=localhost",
-        "-addext",
-        "basicConstraints=CA:FALSE",
-        "-addext",
-        "subjectAltName=DNS:localhost,IP:127.0.0.1",
-    ]);
+    run_openssl(
+        "create untrusted test certificate",
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            untrusted_key.to_str().unwrap(),
+            "-out",
+            untrusted_cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "basicConstraints=CA:FALSE",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ],
+    );
 
     (
         ca_cert,
@@ -391,252 +400,124 @@ fn generate_test_pki(
 }
 
 #[test]
+#[instrument]
 fn serenity_native_tls_verifies_certificates_hostnames_rest_and_gateway() {
     let dir = TempDir::new("annie-mei-tls-verify");
-    let script_path = dir.path().join("mock_tls_server.py");
-    fs::write(&script_path, MOCK_SERVER_SCRIPT).expect("write mock TLS server script");
+    let (ca, valid_cert, valid_key, wrong_host_cert, wrong_host_key, untrusted_cert, untrusted_key) =
+        generate_test_pki(&dir.path);
 
-    let (
-        ca_cert,
-        valid_cert,
-        valid_key,
-        wrong_host_cert,
-        wrong_host_key,
-        untrusted_cert,
-        untrusted_key,
-    ) = generate_test_pki(dir.path());
+    for (case, cert, key, trusted) in [
+        ("valid", &valid_cert, &valid_key, true),
+        ("untrusted", &untrusted_cert, &untrusted_key, false),
+        ("wrong-host", &wrong_host_cert, &wrong_host_key, false),
+    ] {
+        let gateway = MockTlsServer::start(
+            "gateway",
+            cert,
+            key,
+            "",
+            dir.path.join(format!("{case}-gateway.log")),
+        );
+        // Always use valid REST TLS for discovery, so invalid WSS certificates are tested separately.
+        let rest = MockTlsServer::start(
+            "rest",
+            &valid_cert,
+            &valid_key,
+            &format!("wss://localhost:{}", gateway.port),
+            dir.path.join(format!("{case}-rest.log")),
+        );
+        let rejected_rest = (!trusted).then(|| {
+            MockTlsServer::start(
+                "rest",
+                cert,
+                key,
+                "",
+                dir.path.join(format!("{case}-rejected-rest.log")),
+            )
+        });
+        let ports = (rest.port, rejected_rest.as_ref().map(|server| server.port));
+        let output = Command::new(env::current_exe().expect("resolve current test binary"))
+            .args(["--exact", "serenity_native_tls_probe_child", "--ignored"])
+            .env("SSL_CERT_FILE", &ca)
+            .env("SSL_CERT_DIR", &dir.path)
+            .env(
+                PROBE_PORTS,
+                serde_json::to_string(&ports).expect("encode probe ports"),
+            )
+            .output()
+            .expect("run child TLS verification test");
+        assert!(
+            output.status.success(),
+            "{case} TLS probe failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
 
-    let gw_valid = MockTlsServer::start(
-        &script_path,
-        "gateway",
-        &valid_cert,
-        &valid_key,
-        "",
-        dir.path().join("gw-valid.log"),
-    );
-    let gw_untrusted = MockTlsServer::start(
-        &script_path,
-        "gateway",
-        &untrusted_cert,
-        &untrusted_key,
-        "",
-        dir.path().join("gw-untrusted.log"),
-    );
-    let gw_wrong_host = MockTlsServer::start(
-        &script_path,
-        "gateway",
-        &wrong_host_cert,
-        &wrong_host_key,
-        "",
-        dir.path().join("gw-wrong-host.log"),
-    );
-
-    let rest_valid = MockTlsServer::start(
-        &script_path,
-        "rest",
-        &valid_cert,
-        &valid_key,
-        &format!("wss://localhost:{}", gw_valid.port),
-        dir.path().join("rest-valid.log"),
-    );
-    let rest_for_untrusted_gw = MockTlsServer::start(
-        &script_path,
-        "rest",
-        &valid_cert,
-        &valid_key,
-        &format!("wss://localhost:{}", gw_untrusted.port),
-        dir.path().join("rest-for-untrusted-gw.log"),
-    );
-    let rest_for_wrong_host_gw = MockTlsServer::start(
-        &script_path,
-        "rest",
-        &valid_cert,
-        &valid_key,
-        &format!("wss://localhost:{}", gw_wrong_host.port),
-        dir.path().join("rest-for-wrong-host-gw.log"),
-    );
-    let rest_untrusted = MockTlsServer::start(
-        &script_path,
-        "rest",
-        &untrusted_cert,
-        &untrusted_key,
-        "",
-        dir.path().join("rest-untrusted.log"),
-    );
-    let rest_wrong_host = MockTlsServer::start(
-        &script_path,
-        "rest",
-        &wrong_host_cert,
-        &wrong_host_key,
-        "",
-        dir.path().join("rest-wrong-host.log"),
-    );
-
-    let current_exe = env::current_exe().expect("resolve current test binary");
-    let output = Command::new(current_exe)
-        .args([
-            "--exact",
-            "serenity_native_tls_probe_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("SSL_CERT_FILE", &ca_cert)
-        .env("SSL_CERT_DIR", dir.path())
-        .env("ANNIE_TLS_REST_VALID_PORT", rest_valid.port.to_string())
-        .env(
-            "ANNIE_TLS_REST_UNTRUSTED_PORT",
-            rest_untrusted.port.to_string(),
-        )
-        .env(
-            "ANNIE_TLS_REST_WRONG_HOST_PORT",
-            rest_wrong_host.port.to_string(),
-        )
-        .env(
-            "ANNIE_TLS_REST_FOR_UNTRUSTED_GW_PORT",
-            rest_for_untrusted_gw.port.to_string(),
-        )
-        .env(
-            "ANNIE_TLS_REST_FOR_WRONG_HOST_GW_PORT",
-            rest_for_wrong_host_gw.port.to_string(),
-        )
-        .output()
-        .expect("run child TLS verification test");
-
-    assert!(
-        output.status.success(),
-        "child TLS verification failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-
-    let rest_valid_events = rest_valid.events();
-    assert!(
-        rest_valid_events.contains("rest_request:GET /api/v10/gateway/bot"),
-        "expected Discord REST gateway lookup over valid TLS; events: {rest_valid_events:?}"
-    );
-
-    let rest_untrusted_events = rest_untrusted.events();
-    assert!(
-        rest_untrusted_events.contains("tls_error:")
-            && !rest_untrusted_events.contains("rest_request:"),
-        "REST client must reject untrusted certificates during TLS handshake; events: {rest_untrusted_events:?}"
-    );
-
-    let rest_wrong_host_events = rest_wrong_host.events();
-    assert!(
-        rest_wrong_host_events.contains("tls_error:")
-            && !rest_wrong_host_events.contains("rest_request:"),
-        "REST client must reject hostname mismatches during TLS handshake; events: {rest_wrong_host_events:?}"
-    );
-
-    let gw_valid_events = gw_valid.events();
-    assert!(
-        gw_valid_events.contains("ws_upgraded") && gw_valid_events.contains("ws_op:2"),
-        "expected Discord Gateway WSS handshake + Identify (op 2) over valid TLS; events: {gw_valid_events:?}"
-    );
-
-    let gw_untrusted_events = gw_untrusted.events();
-    assert!(
-        gw_untrusted_events.contains("tls_error:") && !gw_untrusted_events.contains("ws_upgraded"),
-        "Gateway WSS client must reject untrusted certificates during TLS handshake; events: {gw_untrusted_events:?}"
-    );
-
-    let gw_wrong_host_events = gw_wrong_host.events();
-    assert!(
-        gw_wrong_host_events.contains("tls_error:")
-            && !gw_wrong_host_events.contains("ws_upgraded"),
-        "Gateway WSS client must reject mismatched hostnames during TLS handshake; events: {gw_wrong_host_events:?}"
-    );
+        let rest_events = rest.events();
+        assert!(
+            rest_events.contains("rest_request:GET /api/v10/gateway/bot"),
+            "{case}: expected REST gateway lookup over trusted TLS, got {rest_events:?}"
+        );
+        let gateway_events = gateway.events();
+        if let Some(rejected_rest) = rejected_rest {
+            let events = rejected_rest.events();
+            assert!(
+                events.contains("tls_error:") && !events.contains("rest_request:"),
+                "{case}: expected REST handshake rejection, got {events:?}"
+            );
+            assert!(
+                gateway_events.contains("tls_error:") && !gateway_events.contains("ws_upgraded"),
+                "{case}: expected Gateway handshake rejection, got {gateway_events:?}"
+            );
+        } else {
+            assert!(
+                gateway_events.contains("ws_upgraded") && gateway_events.contains("ws_op:2"),
+                "expected Gateway upgrade and Identify over trusted TLS, got {gateway_events:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
-#[ignore = "invoked in an isolated process by serenity_native_tls_verifies_certificates_hostnames_rest_and_gateway"]
+#[ignore = "invoked in an isolated process by the TLS verification test"]
+#[instrument]
 async fn serenity_native_tls_probe_child() {
-    let rest_valid_port = env::var("ANNIE_TLS_REST_VALID_PORT").expect("valid rest port");
-    let rest_untrusted_port =
-        env::var("ANNIE_TLS_REST_UNTRUSTED_PORT").expect("untrusted rest port");
-    let rest_wrong_host_port =
-        env::var("ANNIE_TLS_REST_WRONG_HOST_PORT").expect("wrong-host rest port");
-    let rest_for_untrusted_gw_port =
-        env::var("ANNIE_TLS_REST_FOR_UNTRUSTED_GW_PORT").expect("rest port for untrusted gw");
-    let rest_for_wrong_host_gw_port =
-        env::var("ANNIE_TLS_REST_FOR_WRONG_HOST_GW_PORT").expect("rest port for wrong-host gw");
+    let ports = env::var(PROBE_PORTS).expect("probe server ports");
+    let (rest, rejected_rest): (u16, Option<u16>) =
+        serde_json::from_str(&ports).expect("decode probe ports");
+    let http = |port| {
+        HttpBuilder::new("synthetic-bot-token")
+            .proxy(format!("https://localhost:{port}"))
+            .ratelimiter_disabled(true)
+            .build()
+    };
+    if let Some(port) = rejected_rest {
+        let error = http(port)
+            .get_bot_gateway()
+            .await
+            .expect_err("Serenity REST must reject the invalid certificate");
+        assert!(matches!(error, serenity::Error::Http(_)), "{error:?}");
+    }
 
-    // 1. REST succeeds against trusted CA with matching hostname.
-    let valid_http = HttpBuilder::new("synthetic-bot-token")
-        .proxy(format!("https://localhost:{rest_valid_port}"))
-        .ratelimiter_disabled(true)
-        .build();
-    let bot_gateway = valid_http
+    let http = http(rest);
+    let bot_gateway = http
         .get_bot_gateway()
         .await
-        .expect("Serenity REST should succeed against trusted CA with matching hostname");
+        .expect("trusted REST gateway lookup");
     assert_eq!(bot_gateway.shards, 1);
-
-    // 2. REST rejects untrusted self-signed certificate.
-    let untrusted_http = HttpBuilder::new("synthetic-bot-token")
-        .proxy(format!("https://localhost:{rest_untrusted_port}"))
-        .ratelimiter_disabled(true)
-        .build();
-    let untrusted_err = untrusted_http
-        .get_bot_gateway()
+    let mut client = ClientBuilder::new_with_http(http, GatewayIntents::empty())
         .await
-        .expect_err("Serenity REST must reject untrusted certificates");
-    let untrusted_msg = format!("{untrusted_err:?}");
-    assert!(
-        untrusted_msg.contains("Http("),
-        "expected HTTP/TLS transport error, got: {untrusted_msg}"
-    );
-
-    // 3. REST rejects certificate signed by trusted CA with mismatched hostname.
-    let wrong_host_http = HttpBuilder::new("synthetic-bot-token")
-        .proxy(format!("https://localhost:{rest_wrong_host_port}"))
-        .ratelimiter_disabled(true)
-        .build();
-    let wrong_host_err = wrong_host_http
-        .get_bot_gateway()
-        .await
-        .expect_err("Serenity REST must reject hostname mismatches even for trusted CAs");
-    let wrong_host_msg = format!("{wrong_host_err:?}");
-    assert!(
-        wrong_host_msg.contains("Http("),
-        "expected HTTP/TLS transport error, got: {wrong_host_msg}"
-    );
-
-    // 4. Gateway WSS succeeds against trusted CA with matching hostname, completes Identify,
-    //    and exits cleanly on Discord close code 4004.
-    let mut valid_client = ClientBuilder::new_with_http(valid_http, GatewayIntents::empty())
-        .await
-        .expect("build Serenity client for valid gateway TLS");
-    let valid_start = tokio::time::timeout(Duration::from_secs(10), valid_client.start())
-        .await
-        .expect("valid gateway TLS test should finish within timeout");
-    assert!(
-        valid_start.is_err(),
-        "synthetic close code 4004 should stop client cleanly after Identify"
-    );
-
-    // 5. Gateway WSS rejects untrusted certificate (never upgrades to WebSocket).
-    let untrusted_gw_http = HttpBuilder::new("synthetic-bot-token")
-        .proxy(format!("https://localhost:{rest_for_untrusted_gw_port}"))
-        .ratelimiter_disabled(true)
-        .build();
-    let mut untrusted_gw_client =
-        ClientBuilder::new_with_http(untrusted_gw_http, GatewayIntents::empty())
-            .await
-            .expect("build Serenity client for untrusted gateway TLS");
-    let _ = tokio::time::timeout(Duration::from_secs(2), untrusted_gw_client.start()).await;
-    untrusted_gw_client.shard_manager.shutdown_all().await;
-
-    // 6. Gateway WSS rejects trusted CA certificate with mismatched hostname (never upgrades).
-    let wrong_host_gw_http = HttpBuilder::new("synthetic-bot-token")
-        .proxy(format!("https://localhost:{rest_for_wrong_host_gw_port}"))
-        .ratelimiter_disabled(true)
-        .build();
-    let mut wrong_host_gw_client =
-        ClientBuilder::new_with_http(wrong_host_gw_http, GatewayIntents::empty())
-            .await
-            .expect("build Serenity client for wrong-host gateway TLS");
-    let _ = tokio::time::timeout(Duration::from_secs(2), wrong_host_gw_client.start()).await;
-    wrong_host_gw_client.shard_manager.shutdown_all().await;
+        .expect("build Serenity client for Gateway TLS");
+    let seconds = if rejected_rest.is_some() { 2 } else { 10 };
+    let start = tokio::time::timeout(Duration::from_secs(seconds), client.start()).await;
+    if rejected_rest.is_none() {
+        assert!(
+            start
+                .expect("trusted Gateway should finish within timeout")
+                .is_err(),
+            "synthetic close code 4004 should stop the client after Identify"
+        );
+    } else {
+        client.shard_manager.shutdown_all().await;
+    }
 }
