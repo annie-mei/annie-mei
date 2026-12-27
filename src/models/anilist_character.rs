@@ -16,7 +16,6 @@ const SPAN_CLOSE: &str = "</span>";
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Character {
-    #[allow(dead_code)]
     id: u32,
     name: CharacterName,
     image: Option<CharacterImage>,
@@ -124,6 +123,11 @@ impl CharacterName {
 }
 
 impl Character {
+    #[tracing::instrument(skip(self))]
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
+
     pub fn name(&self) -> &CharacterName {
         &self.name
     }

@@ -23,10 +23,14 @@ REPOSITORY = "annie-mei/annie-mei"
 SENTRY_ORG = "annie-mei"
 SENTRY_PROJECT = "annie-mei"
 OBSERVATION_MINUTES = 30
+REPLY_GRACE = timedelta(minutes=1)
 MAX_REPAIRS = 2
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+INVOCATION_RE = re.compile(r"^[0-9a-f]{32}$")
+PROBED_COMMANDS = {"anime", "manga", "character"}
+DELIVERY_FAILURES = {"rejected", "timeout", "transport_error", "unexpected"}
 UPLOAD_TOKENS = {"SENTRY_AUTH_TOKEN", "sentry_upload_token", "release_upload_token"}
 
 OWNERSHIP = {
@@ -73,8 +77,15 @@ def fmt_ts(dt: datetime) -> str:
 
 def read_json(path: str | Path) -> dict[str, Any]:
     raw = sys.stdin.read() if str(path) == "-" else Path(path).read_text(encoding="utf-8")
+
+    def unique_keys(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        data = dict(items)
+        if len(data) != len(items):
+            raise MonitorError("Duplicate JSON evidence key")
+        return data
+
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=unique_keys)
     except ValueError as err:
         raise MonitorError(f"Invalid JSON ({path}): {err}") from err
     if not isinstance(data, dict):
@@ -250,6 +261,16 @@ def cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         raise MonitorError("Missing ticket")
     if spec.get("repository", REPOSITORY) != REPOSITORY:
         raise MonitorError(f"Unsupported repository (expected {REPOSITORY})")
+    smoke_mode = spec.get("smoke_mode", "client")
+    if smoke_mode not in ("client", "automated_backend"):
+        raise MonitorError("smoke_mode must be client or automated_backend")
+    commands = spec.get("affected_commands", [])
+    if smoke_mode == "automated_backend" and (
+        not isinstance(commands, list) or not commands
+        or any(not isinstance(command, str) or command not in PROBED_COMMANDS for command in commands)
+        or len(commands) != len(set(commands))
+    ):
+        raise MonitorError("Automated smoke requires a nonempty list of distinct, covered backend commands")
     cand = spec.get("candidate") if isinstance(spec.get("candidate"), dict) else {}
     tag, commit = cand.get("tag"), cand.get("commit")
     if not isinstance(tag, str) or not TAG_RE.fullmatch(tag) or not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
@@ -259,6 +280,9 @@ def cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         raise MonitorError(f"candidate.sentry_release must match {expected_rel}")
     rb = eval_rollback(spec.get("known_good"), spec.get("rollback_path"), spec.get("data_compatibility"))
     base = eval_baseline(spec.get("sentry_baseline"), now)
+    if smoke_mode == "automated_backend" and base["status"] == "ready" and spec["sentry_baseline"].get("traffic_kind") != "organic_discord_commands":
+        base["status"] = "unknown"
+        base["unknowns"].append("Automated smoke requires an organic Discord traffic baseline")
     blockers, unknowns = rb["blockers"] + base["blockers"], rb["unknowns"] + base["unknowns"]
     pre_status = "blocked" if blockers else ("unknown" if unknowns else "ready")
     state = {
@@ -268,7 +292,8 @@ def cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "created_at": fmt_ts(now),
         "updated_at": fmt_ts(now),
         "status": "ready_for_launch" if pre_status == "ready" else f"predeploy_{pre_status}",
-        "affected_commands": spec.get("affected_commands", []),
+        "affected_commands": commands,
+        "smoke_mode": smoke_mode,
         "predeploy": {"status": pre_status, "blockers": blockers, "unknowns": unknowns, "known_good": spec.get("known_good"), "rollback_path": spec.get("rollback_path"), "data_compatibility": spec.get("data_compatibility"), "rollback_readiness": rb, "sentry_baseline": spec.get("sentry_baseline"), "baseline_evaluation": base},
         "current_rollback_readiness": rb,
         "planned_deployments": [{"role": "initial", "tag": tag, "commit": commit, "repair_number": 0, "run_id": None}],
@@ -400,6 +425,7 @@ def cmd_ingest_event(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         dep = {
             "deployment_key": dep_key, "role": role, "repair_number": rep_num, "run_id": run_id, "commit": commit, "tag": tag,
             "sentry_release": f"annie-mei@{tag[1:]}", "operation": op, "workflow_status": wf_status, "conclusion": conclusion,
+            "smoke_mode": state.get("smoke_mode", "client") if role == "initial" else "client",
             "deploy_job_conclusion": deploy_job, "sentry_release_step": ev.get("sentry_release_step", "unknown"),
             "sentry_symbols_step": ev.get("sentry_symbols_step", "unknown"), "started_at": fmt_ts(started_at),
             "completed_at": fmt_ts(completed_at) if completed_at else None, "observation_started_at": None,
@@ -446,13 +472,73 @@ def cmd_ingest_event(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     return {"action": "ingest-event", "disposition": "tracked", "deployment_key": dep_key, "role": dep["role"], "deployment_status": dep["status"], "state_status": state["status"], "observation_deadline_at": dep["observation_deadline_at"], "repairs_attempted": state["repairs_attempted"], "recovery": recovery, "alerts": alerts}, 0
 
 
+def verify_release_probe(dep: dict, payload: dict, now: datetime, rev_failed: bool,
+                         failures: list[str], unknowns: list[str]) -> bool:
+    probe = payload.get("release_probe")
+    rev = payload.get("running_revision")
+    if not isinstance(probe, dict) or not isinstance(rev, dict):
+        unknowns.append("Missing attributable release_probe or running_revision evidence")
+        return False
+    invocation = probe.get("invocation_id")
+    digest = norm_sha256(probe.get("binary_sha256"))
+    if (
+        not isinstance(invocation, str) or not INVOCATION_RE.fullmatch(invocation)
+        or invocation != rev.get("invocation_id")
+        or not digest
+        or not is_uint(probe.get("run_id")) or probe["run_id"] != dep["run_id"]
+        or probe.get("commit") != dep["commit"] or probe.get("tag") != dep["tag"]
+        or probe.get("version") != dep["tag"][1:]
+    ):
+        raise MonitorError("Release probe does not match the running revision, deployment run, and invocation")
+    captured = parse_ts(probe.get("captured_at"), "release_probe.captured_at")
+    if not dep.get("completed_at") or not parse_ts(dep["started_at"]) <= captured <= min(now, parse_ts(dep["completed_at"])):
+        raise MonitorError("Release probe is outside the completed workflow run")
+    if dep.get("release_probe") is not None and probe != dep["release_probe"]:
+        raise MonitorError("Cannot replace the collected probe for this deployment")
+    if dep.get("probe_finished") and not (rev_failed and not dep["regression_locked"]):
+        raise MonitorError("Duplicate release probe evidence for this deployment")
+    results = probe.get("results")
+    if (not isinstance(probe.get("gateway_ready"), bool)
+        or probe.get("registration") not in ("passed", "mismatched", "failed", "unverified")
+        or not isinstance(results, dict) or results.keys() - PROBED_COMMANDS
+        or any(status not in ("passed", "mismatched", "unverified") for status in results.values())):
+        raise MonitorError("Malformed release probe verdicts")
+    qa = payload.get("qa")
+    if not isinstance(qa, dict) or (
+        qa.get("commit") != dep["commit"] or qa.get("workflow") != "qa.yml"
+        or qa.get("conclusion") != "success" or not is_uint(qa.get("run_id")) or qa["run_id"] == 0
+    ):
+        unknowns.append("Disposable QA must pass on the exact deployed commit")
+    if probe.get("gateway_ready") is not True:
+        unknowns.append("No invocation-scoped Gateway readiness")
+    if probe.get("registration") in ("failed", "mismatched"):
+        failures.append("Discord command registration failed or did not match the catalog")
+    elif probe.get("registration") != "passed":
+        unknowns.append("Discord command registration is unverified")
+    if results.keys() != PROBED_COMMANDS:
+        unknowns.append("Release probe did not report exactly the three expected commands")
+    for command in sorted(PROBED_COMMANDS):
+        if results.get(command) == "mismatched":
+            failures.append(f"Release probe result did not match for /{command}")
+        elif results.get(command) != "passed":
+            unknowns.append(f"Release probe for /{command} is unverified; investigate upstream and application separately")
+    # Missing QA can be reconciled; an accepted result or negative finding must
+    # not be replaced by a different upload for the same invocation.
+    dep["release_probe"] = probe
+    dep["probe_invocation_id"] = invocation
+    dep["probe_binary_sha256"] = digest
+    return True
+
+
 def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     now = datetime.now(UTC) if args.now is None else parse_ts(args.now, "--now")
     path = Path(args.state)
     state = read_json(path)
     dep = active_dep(state, args.deployment)
+    automated = dep.get("smoke_mode") == "automated_backend"
     payload = read_json(args.input)
     rev_fail, rev_unk, smk_fail, smk_unk = [], [], [], []
+    invocation = None
     rev = payload.get("running_revision")
     if not isinstance(rev, dict):
         rev_unk.append("Missing running_revision evidence")
@@ -466,16 +552,30 @@ def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], i
             rev_fail.append(f"Running tag mismatch: expected {dep['tag']}, got {obs_tag!r}")
         if has_v and obs_ver != dep["tag"][1:]:
             rev_fail.append(f"Running version mismatch: expected {dep['tag'][1:]}, got {obs_ver!r}")
+        if automated:
+            if not has_t or not has_v:
+                rev_unk.append("Automated smoke requires both observed_tag and observed_version")
+            commit = rev.get("observed_commit")
+            if not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
+                rev_unk.append("Automated smoke requires a valid observed_commit")
+            elif commit != dep["commit"]:
+                rev_fail.append(f"Running commit mismatch: expected {dep['commit']}, got {commit}")
         if rev.get("startup_ready") is False:
             rev_fail.append("Startup readiness failed")
         elif rev.get("startup_ready") is not True:
             rev_unk.append("Missing startup_ready confirmation")
-        if not isinstance(rev.get("invocation_id"), str) or not rev["invocation_id"].strip():
+        invocation = rev.get("invocation_id")
+        if not isinstance(invocation, str) or not invocation.strip():
             rev_unk.append("Missing systemd InvocationID")
-    rev_st = "failed" if rev_fail else ("unknown" if rev_unk else "verified")
 
     smoke = payload.get("smoke_tests")
-    if not isinstance(smoke, dict):
+    if automated:
+        if verify_release_probe(dep, payload, now, bool(rev_fail), smk_fail, smk_unk):
+            dep["probe_finished"] = bool(smk_fail) or not (smk_unk or rev_fail or rev_unk)
+        else:
+            rev_unk.append("Running revision readback is not attributable to the deployment probe")
+            rev_fail.clear()
+    elif not isinstance(smoke, dict):
         smk_unk.append("Missing smoke_tests evidence")
     else:
         if smoke.get("auth_healthz_only") is True:
@@ -489,6 +589,8 @@ def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], i
                 if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
                     smk_unk.append("Malformed smoke-test entry")
                     continue
+                if item["name"] in seen:
+                    raise MonitorError("Duplicate client smoke result")
                 seen.add(item["name"])
                 if item.get("status") == "failed":
                     smk_fail.append(f"Smoke test failed for {item['name']}: {item.get('detail') or 'failed'}")
@@ -497,9 +599,13 @@ def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], i
             miss = sorted(set(state.get("affected_commands") or []) - seen)
             if miss:
                 smk_unk.append(f"Missing smoke tests for affected commands: {', '.join(miss)}")
+    rev_st = "failed" if rev_fail else ("unknown" if rev_unk else "verified")
     smk_st = "failed" if smk_fail else ("unverified" if smk_unk else "passed")
 
-    dep["running_revision_verification"] = {"status": rev_st, "recorded_at": fmt_ts(now), "reasons": rev_fail, "unknowns": rev_unk}
+    if rev_st == "verified" and rev.get("organic_delivery_supported") is True:
+        dep["organic_delivery_required"] = True
+    dep["running_revision_verification"] = {"status": rev_st, "recorded_at": fmt_ts(now), "reasons": rev_fail,
+                                           "unknowns": rev_unk, "invocation_id": invocation if rev_st == "verified" else None}
     dep["smoke_evidence"] = {"status": smk_st, "recorded_at": fmt_ts(now), "reasons": smk_fail, "unknowns": smk_unk}
     alerts: list[dict[str, Any]] = []
     if rev_st == "failed" or smk_st == "failed":
@@ -515,6 +621,55 @@ def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], i
     save_state(path, state)
     overall = "failed" if (rev_st == "failed" or smk_st == "failed") else ("verified" if (rev_st == "verified" and smk_st == "passed") else "unverified")
     return {"action": "record-verification", "deployment_key": dep["deployment_key"], "overall_status": overall, "running_revision_status": rev_st, "smoke_status": smk_st, "reasons": rev_fail + smk_fail, "unknowns": rev_unk + smk_unk, "alerts": alerts, "state_status": state["status"]}, {"verified": 0, "failed": 1, "unverified": 2}[overall]
+
+
+def evaluate_organic_delivery(dep: dict, sample: dict, deadline: datetime, observed_at: datetime,
+                              issues: list[str], missing: list[str]) -> dict:
+    evidence = sample.get("organic_delivery")
+    invocation = dep.get("probe_invocation_id") or (dep.get("running_revision_verification") or {}).get("invocation_id")
+    report = {command: {"ack": "unverified", "reply": "unverified"} for command in sorted(PROBED_COMMANDS)}
+    if not isinstance(evidence, dict) or (
+        evidence.get("source") != "amp_sentry_mcp" or evidence.get("release") != dep["sentry_release"]
+        or not invocation or evidence.get("invocation_id") != invocation
+    ):
+        missing.append("Organic reply evidence is unavailable or does not match the running invocation")
+        return report
+    try:
+        start = parse_ts(evidence.get("window_start"), "organic_delivery.window_start")
+        end = parse_ts(evidence.get("window_end"), "organic_delivery.window_end")
+        if start != parse_ts(dep["started_at"]) or not start < end <= min(observed_at, deadline):
+            raise MonitorError("Organic acknowledgement window must cover the pinned run up to the elapsed observation window")
+        query_end = parse_ts(evidence.get("queried_through", evidence.get("window_end")), "organic_delivery.queried_through")
+        if not end <= query_end <= min(observed_at, deadline + REPLY_GRACE):
+            raise MonitorError("Organic reply query exceeds the elapsed window or the one-minute reply grace period")
+    except MonitorError as err:
+        missing.append(str(err))
+        return report
+    if observed_at >= deadline and end != deadline:
+        missing.append("Organic reply query does not cover the full observation window")
+    counts = evidence.get("counts")
+    allowed = {"ack": (DELIVERY_FAILURES - {"unexpected"}) | {"accepted"},
+               "reply": DELIVERY_FAILURES | {"expected", "fallback"}}
+    if not isinstance(counts, dict) or set(counts) - PROBED_COMMANDS or any(
+        not isinstance(stages, dict) or set(stages) - allowed.keys() or any(
+            not isinstance(outcomes, dict) or set(outcomes) - allowed[stage] or any(not is_uint(n) for n in outcomes.values())
+            for stage, outcomes in stages.items()
+        ) for stages in counts.values()
+    ):
+        missing.append("Malformed organic acknowledgement or final reply counts")
+        return report
+    for command, stages in counts.items():
+        for stage, outcomes in stages.items():
+            failed = sorted(outcome for outcome in DELIVERY_FAILURES if outcomes.get(outcome, 0))
+            if failed:
+                issues.append(f"Organic /{command} {stage} failed: {', '.join(failed)}")
+                report[command][stage] = "failed"
+            elif outcomes.get("accepted" if stage == "ack" else "expected"):
+                report[command][stage] = "observed"
+            report[command][f"{stage}_counts"] = outcomes
+        if observed_at >= deadline and stages.get("ack", {}).get("accepted", 0) != sum(stages.get("reply", {}).values()):
+            missing.append(f"Organic /{command} accepted acknowledgement and final reply counts do not agree")
+    return report
 
 
 def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -562,6 +717,30 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         issues.append("Bot service is down or inactive")
     if sample.get("restarted_unexpectedly") is True:
         issues.append("Bot restarted unexpectedly during observation window")
+    organic_delivery = None
+    automated = dep.get("smoke_mode") == "automated_backend"
+    if automated or dep.get("organic_delivery_required") or "organic_delivery" in sample:
+        organic_delivery = evaluate_organic_delivery(dep, sample, deadline, observed_at, issues, missing)
+    if automated and observed_at >= deadline:
+        running = sample.get("running_service")
+        if not isinstance(running, dict) or running.get("source") != "bot-telemetry.yml":
+            missing.append("Missing post-window service readback")
+        else:
+            try:
+                checked_at = parse_ts(running.get("captured_at"), "running_service.captured_at")
+                if not deadline <= checked_at <= observed_at:
+                    raise MonitorError("Service readback must follow the observation window")
+                observed_id, observed_digest = running.get("invocation_id"), norm_sha256(running.get("binary_sha256"))
+                if running.get("active") is False:
+                    bot_down = True
+                    issues.append("Bot service is inactive at closeout")
+                elif (running.get("active") is not True or not dep.get("probe_binary_sha256")
+                      or not isinstance(observed_id, str) or not INVOCATION_RE.fullmatch(observed_id) or not observed_digest):
+                    missing.append("Service readback is incomplete")
+                elif (observed_id, observed_digest) != (dep["probe_invocation_id"], dep["probe_binary_sha256"]):
+                    issues.append("Service no longer matches the verified invocation and deployed binary")
+            except MonitorError as err:
+                missing.append(str(err))
 
     base_eval = state["predeploy"]["baseline_evaluation"]
     baseline = state["predeploy"].get("sentry_baseline") or {}
@@ -613,6 +792,9 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             missing.append("Missing error_events")
         if not is_uint(new_iss):
             missing.append("Missing new_issues")
+        if dep.get("smoke_mode") == "automated_backend" and sample.get("traffic_kind") != "organic_discord_commands":
+            traffic = None
+            missing.append("Sentry traffic must count organic Discord command activity only")
         if not is_uint(traffic):
             missing.append("Missing traffic_events")
         elif traffic == 0:
@@ -683,6 +865,8 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     ev_out = {"verdict": verdict, "window_complete": window_done, "full_window_covered": full_cov, "covered_intervals": dep["covered_intervals"], "observed_at": fmt_ts(observed_at), "observation_deadline_at": fmt_ts(deadline), "remaining_seconds": max(0, int((deadline - observed_at).total_seconds())), "source": source, "traffic_comparison": traffic_cmp, "issues": issues, "missing_evidence": missing, "recovery": rec}
     dep["seen_observation_ids"].append(obs_id)
+    if organic_delivery is not None:
+        ev_out["organic_delivery"] = organic_delivery
     if verified_metadata:
         ev_out["sentry_metadata"] = verified_metadata
     dep["observations"].append({"observation_id": obs_id, "evaluation": ev_out})

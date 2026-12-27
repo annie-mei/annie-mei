@@ -7,6 +7,7 @@ pub mod manga;
 pub mod ping;
 pub mod recommend;
 pub mod register;
+pub mod release_smoke;
 pub mod response;
 pub mod search;
 pub mod settings;

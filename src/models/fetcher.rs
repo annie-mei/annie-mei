@@ -56,29 +56,26 @@ pub trait Response {
     fn get_search_query(&self) -> String;
 }
 
-#[instrument(
-    name = "anilist.fetch_cached_search",
-    skip(fetch, is_cacheable),
-    fields(cache_key = %cache_key)
-)]
-async fn fetch_cached_search<T: DeserializeOwned>(
-    cache_key: String,
+#[instrument(name = "anilist.fetch_cached_search", skip(fetch, is_cacheable))]
+async fn fetch_search<T: DeserializeOwned>(
+    cache_key: Option<String>,
     fetch: impl Future<Output = Result<String, AniListRequestError>>,
     is_cacheable: impl Fn(&str) -> bool,
 ) -> Option<T> {
-    let lookup_key = cache_key.clone();
-    match task::spawn_blocking(move || read_cached_anilist_response(lookup_key)).await {
-        Ok(Ok(cached)) => {
-            if is_cacheable(&cached)
-                && let Ok(response) = serde_json::from_str(&cached)
-            {
-                info!("AniList search cache hit");
-                return Some(response);
+    if let Some(lookup_key) = cache_key.clone() {
+        match task::spawn_blocking(move || read_cached_anilist_response(lookup_key)).await {
+            Ok(Ok(cached)) => {
+                if is_cacheable(&cached)
+                    && let Ok(response) = serde_json::from_str(&cached)
+                {
+                    info!("AniList search cache hit");
+                    return Some(response);
+                }
+                warn!("Ignoring unusable AniList search cache entry");
             }
-            warn!("Ignoring unusable AniList search cache entry");
+            Ok(Err(err)) => info!(error = %err, "AniList search cache miss"),
+            Err(err) => error!(error = %err, "Failed to read AniList search cache"),
         }
-        Ok(Err(err)) => info!(error = %err, "AniList search cache miss"),
-        Err(err) => error!(error = %err, "Failed to read AniList search cache"),
     }
 
     let raw = match fetch.await {
@@ -95,10 +92,12 @@ async fn fetch_cached_search<T: DeserializeOwned>(
             return None;
         }
     };
-    if is_cacheable(&raw) {
-        write_cached_anilist_response_async(cache_key, raw).await;
-    } else {
-        info!("Skipping Redis cache write for empty or uncacheable AniList search response");
+    if let Some(cache_key) = cache_key {
+        if is_cacheable(&raw) {
+            write_cached_anilist_response_async(cache_key, raw).await;
+        } else {
+            info!("Skipping Redis cache write for empty or uncacheable AniList search response");
+        }
     }
 
     Some(response)
@@ -136,6 +135,7 @@ pub async fn fetch<
     client: &AniListClient,
     response_config: &impl Response,
     media_type: Type,
+    use_cache: bool,
 ) -> Option<(T, TitleVariant)> {
     match response_config.get_argument() {
         Argument::Id(value) => {
@@ -164,9 +164,8 @@ pub async fn fetch<
                 .map(|media| (media, TitleVariant::Romaji))
         }
         Argument::Search(value) => {
-            let cache_key = format!("{}:{value}", media_type.as_ref());
-            let fetch_response: MediaResponse<T> = fetch_cached_search(
-                cache_key,
+            let fetch_response: MediaResponse<T> = fetch_search(
+                use_cache.then(|| format!("{}:{value}", media_type.as_ref())),
                 fetch_by_name(client, response_config.get_search_query(), value.clone()),
                 |raw| is_cacheable_media_search_response(raw, media_type.clone()),
             )
@@ -184,6 +183,7 @@ pub async fn fetch_character(
     client: &AniListClient,
     response_config: &impl Response,
     allow_spoilers: bool,
+    use_cache: bool,
 ) -> Option<Character> {
     match response_config.get_argument() {
         Argument::Id(value) => {
@@ -208,9 +208,8 @@ pub async fn fetch_character(
             fetch_response.data.and_then(|data| data.character)
         }
         Argument::Search(value) => {
-            let cache_key = format!("character:v2:{value}");
-            let fetch_response: CharacterResponse = fetch_cached_search(
-                cache_key,
+            let fetch_response: CharacterResponse = fetch_search(
+                use_cache.then(|| format!("character:v2:{value}")),
                 fetch_by_raw_name(client, response_config.get_search_query(), value.clone()),
                 is_cacheable_character_search_response,
             )

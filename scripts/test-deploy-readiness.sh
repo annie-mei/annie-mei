@@ -31,17 +31,16 @@ fi
 extracted_script="$temp_dir/restart-service.sh"
 metadata_script="$temp_dir/release-meta.sh"
 rollback_download_script="$temp_dir/rollback-download.sh"
+probe_script="$temp_dir/release-probe.sh"
 
-# Extract the exact workflow bash scripts ("Determine release metadata",
-# "Download and verify rollback release assets", and "Restart service") and
-# verify the follow-up auth /healthz step is preserved immediately after restart.
-python3 - "$workflow_file" "$extracted_script" "$metadata_script" "$rollback_download_script" <<'PY'
+# Exercise the exact workflow scripts and keep the auth health check after restart.
+python3 - "$workflow_file" "$extracted_script" "$metadata_script" "$rollback_download_script" "$probe_script" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 workflow_path = Path(sys.argv[1])
-out_path, meta_path, dl_path = map(Path, sys.argv[2:5])
+out_path, meta_path, dl_path, probe_path = map(Path, sys.argv[2:6])
 text = workflow_path.read_text()
 
 def extract(pattern: str, label: str) -> str:
@@ -61,7 +60,7 @@ dl_path.write_text(extract(
     "Download and verify rollback release assets step",
 ))
 restart_match = re.search(
-    r"- name: Restart service\n.*?ssh oci-via-cloudflare bash -s -- \"\$RELEASE_TAG\" <<'EOF'\n(.*?)\n[ ]*EOF\n",
+    r"- name: Restart service\n.*?ssh oci-via-cloudflare bash -s -- \"\$RELEASE_TAG\" <<'EOF'[^\n]*\n(.*?)\n[ ]*EOF\n",
     text,
     re.DOTALL,
 )
@@ -72,6 +71,10 @@ healthz_match = re.search(
     re.DOTALL,
 )
 assert healthz_match, "Verify /healthz over Cloudflare step missing after Restart service"
+probe_path.write_text(extract(
+    r"- name: Collect deployed release smoke evidence\n.*?<<'EOF'\n(.*?)\n[ ]*EOF\n",
+    "Collect deployed release smoke evidence ssh heredoc",
+))
 
 lines = restart_match.group(1).splitlines()
 non_empty = [line for line in lines if line.strip()]
@@ -82,6 +85,7 @@ PY
 bash -n "$extracted_script"
 bash -n "$metadata_script"
 bash -n "$rollback_download_script"
+bash -n "$probe_script"
 
 setup_case() {
   local name=$1
@@ -628,5 +632,49 @@ status=$?
 set -e
 test "$status" -ne 0
 assert_contains "$dl_dir/bad.log" "FAILED"
+
+# 17. Only the deployed executable in the ready invocation may supply evidence.
+probe_dir=$(setup_case release-probe)
+printf '#!/bin/bash\ncase "$1" in\n  --version) echo "annie-mei 3.3.0";;\n  release-smoke) echo '\''{"anime":"passed","manga":"passed","character":"passed"}'\'';;\n  *) exit 1;;\nesac\n' > "$probe_dir/deploy/annie-mei"
+digest=$(sha256sum "$probe_dir/deploy/annie-mei" | awk '{print $1}')
+invocation=abcdef0123456789abcdef0123456789
+printf '%s\n' "$invocation" > "$probe_dir/state/invocation_id"
+cat > "$probe_dir/bin/ps" <<'EOF'
+#!/bin/bash
+printf '9001\n9002\n'
+EOF
+cat > "$probe_dir/bin/sudo" <<'EOF'
+#!/bin/bash
+case "$*" in
+  'systemctl show -p ControlGroup --value annie-mei') echo /system.slice/annie-mei.service ;;
+  'awk '*'/proc/9001/cgroup') exit 1 ;;
+  'awk '*'/proc/9002/cgroup') exit 0 ;;
+  'sha256sum --check --strict --status')
+    # Stand in for /proc/9002/exe, which represents the running image.
+    read -r expected path
+    [[ "$path" == /proc/9002/exe && "$expected" == "${MOCK_RUNNING_DIGEST:-$PROBE_DIGEST}" ]] ;;
+  *) exec "$@" ;;
+esac
+EOF
+chmod +x "$probe_dir/bin/ps" "$probe_dir/bin/sudo"
+run_probe() (
+  export PATH="$probe_dir/bin:$PATH" DEPLOY_DIR="$probe_dir/deploy" MOCK_STATES=active
+  export MOCK_STATE_DIR="$probe_dir/state" MOCK_CALL_LOG="$probe_dir/calls.log" PROBE_DIGEST="$digest"
+  bash "$probe_script" v3.3.0 "$kg_sha" "$1" "$digest" 200
+)
+printf 'annie_mei_readiness: Global command registration: %s\n' passed passed > "$probe_dir/state/journal_$invocation.log"
+run_probe "$invocation" > "$probe_dir/stdout.log"
+assert_contains "$probe_dir/stdout.log" '"registration":"passed"'
+assert_contains "$probe_dir/stdout.log" '"character":"passed"'
+assert_contains "$probe_dir/stdout.log" "\"invocation_id\":\"$invocation\""
+for verdict in mismatched failed; do
+  printf 'annie_mei_readiness: Global command registration: %s\n' passed "$verdict" passed > "$probe_dir/state/journal_$invocation.log"
+  run_probe "$invocation" > "$probe_dir/stdout.log"
+  assert_contains "$probe_dir/stdout.log" "\"registration\":\"$verdict\""
+done
+if MOCK_RUNNING_DIGEST=wrong run_probe "$invocation" || run_probe 0123456789abcdef0123456789abcdef; then
+  echo 'Release smoke evidence unexpectedly accepted a different binary or invocation' >&2
+  exit 1
+fi
 
 echo "All deploy readiness workflow tests passed"

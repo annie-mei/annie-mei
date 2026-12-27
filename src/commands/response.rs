@@ -13,7 +13,13 @@
 //!    appropriate Serenity calls.
 //! 3. Write tests against the core handler — no Discord token needed.
 
-use serenity::all::CreateEmbed;
+use serenity::{
+    all::{CommandInteraction, CreateEmbed, EditInteractionResponse},
+    http::{Http, HttpError},
+};
+use tracing::{info, instrument};
+
+use crate::utils::statics::INVOCATION_ID;
 
 /// The intended response from a slash-command handler.
 ///
@@ -38,6 +44,68 @@ pub enum CommandResponse {
     ///
     /// Boxed to avoid a large size difference between enum variants.
     Embed(Box<CreateEmbed>),
+}
+
+/// Record Discord's acknowledgement separately from the eventual reply.
+#[instrument(skip(http, interaction))]
+pub(super) async fn defer_search(
+    http: &Http,
+    interaction: &CommandInteraction,
+    command: &'static str,
+) -> Option<i64> {
+    let result = interaction.defer(http).await;
+    let ack_at_ms = chrono::Utc::now().timestamp_millis();
+    record_delivery(
+        command,
+        "ack",
+        result.as_ref().err().map_or("accepted", delivery_error),
+        ack_at_ms,
+    );
+    result.ok().map(|()| ack_at_ms)
+}
+
+#[instrument(skip(http, interaction, response))]
+pub(super) async fn edit_search(
+    http: &Http,
+    interaction: &CommandInteraction,
+    command: &'static str,
+    ack_at_ms: i64,
+    response: CommandResponse,
+) {
+    let (edit, expected_embed) = match response {
+        CommandResponse::Embed(embed) => (EditInteractionResponse::new().embed(*embed), true),
+        CommandResponse::Content(text) | CommandResponse::Message(text) => {
+            (EditInteractionResponse::new().content(text), false)
+        }
+    };
+    let outcome = match interaction.edit_response(http, edit).await {
+        Ok(reply) if expected_embed && reply.embeds.len() == 1 => "expected",
+        Ok(_) if expected_embed => "unexpected",
+        Ok(_) => "fallback",
+        Err(error) => delivery_error(&error),
+    };
+    record_delivery(command, "reply", outcome, ack_at_ms);
+}
+
+#[instrument(skip_all)]
+fn delivery_error(error: &serenity::Error) -> &'static str {
+    match error {
+        serenity::Error::Http(HttpError::Request(error)) if error.is_timeout() => "timeout",
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(_)) => "rejected",
+        _ => "transport_error",
+    }
+}
+
+#[instrument(skip_all)]
+fn record_delivery(command: &str, stage: &str, outcome: &str, ack_at_ms: i64) {
+    // Do not attach the interaction span, which has user-level context.
+    // Both stages use the same acknowledgement time so a later reply can
+    // count toward that window without logging an interaction identifier.
+    let invocation = std::env::var(INVOCATION_ID).unwrap_or_default();
+    info!(target: "annie_mei_delivery", parent: None,
+        release = concat!("annie-mei@", env!("CARGO_PKG_VERSION")),
+        invocation_id = invocation.as_str(), command, stage, outcome, ack_at_ms, "organic_discord_delivery"
+    );
 }
 
 #[cfg(test)]
