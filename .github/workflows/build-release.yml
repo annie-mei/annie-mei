@@ -131,6 +131,19 @@ jobs:
               echo "::error::Rollback requires 64-character lowercase SHA256 digests for annie-mei and mei.jpg"
               exit 1
             fi
+          elif [[ "$is_release" == "true" ]]; then
+            # Look up the exact ref before peeling it; rev-parse can guess a branch name.
+            tag_ref="refs/tags/${tag_name}"
+            if ! tag_object="$(git show-ref --verify --hash "$tag_ref" 2>/dev/null)" ||
+               ! tag_commit="$(git rev-parse --verify "${tag_object}^{commit}" 2>/dev/null)"; then
+              echo "::error::Release tag ${tag_ref} could not be resolved to a commit"
+              exit 1
+            fi
+            head_commit="$(git rev-parse --verify HEAD)"
+            if [[ "$tag_commit" != "$head_commit" ]]; then
+              echo "::error::Release tag ${tag_ref} (${tag_commit}) does not match checkout (${head_commit})"
+              exit 1
+            fi
           fi
 
           echo "version=${version}" >> "$GITHUB_OUTPUT"
