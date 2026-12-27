@@ -40,10 +40,11 @@ const OTHER_USER: &str = "200000000000000006";
 const GUILD: &str = "200000000000000007";
 const TOKEN: &str = "synthetic-qa-token";
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Upstream {
     Success,
     EmptySearchThenSuccess,
+    SearchResponses { first: Value, next: Value },
     Unavailable,
     Timeout,
 }
@@ -80,7 +81,7 @@ async fn record_request(
         arrived_at: Instant::now(),
     });
     if method == Method::POST && path == "/graphql" {
-        match state.upstream {
+        match &state.upstream {
             Upstream::Success => {
                 return Json(
                     serde_json::from_str::<Value>(include_str!("fixtures/anilist/qa-anime.json"))
@@ -104,6 +105,12 @@ async fn record_request(
                         .expect("valid fixture"),
                 )
                 .into_response();
+            }
+            Upstream::SearchResponses { first, next } => {
+                let call = state
+                    .graphql_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Json(if call == 0 { first } else { next }.clone()).into_response();
             }
             Upstream::Unavailable => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             Upstream::Timeout => {
@@ -304,9 +311,11 @@ fn command(name: &str, user: &str, search: Option<&str>) -> Value {
     payload["authorizing_integration_owners"]["1"] = json!(user);
     payload["data"]["name"] = json!(name);
     payload["data"]["options"] = search.map_or(json!([]), |search| {
-        json!([{
-            "name": "search", "type": 3, "value": search
-        }])
+        let mut options = vec![json!({"name": "search", "type": 3, "value": search})];
+        if name == "character" {
+            options.push(json!({"name": "spoilers", "type": 3, "value": "disallow"}));
+        }
+        json!(options)
     });
     payload
 }
@@ -577,4 +586,130 @@ async fn empty_anilist_search_outage_is_not_cached_and_recovers_immediately() {
         cached_hit["embeds"][0]["url"],
         "https://anilist.co/anime/900001"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable services; run scripts/qa.sh"]
+#[instrument]
+async fn malformed_anilist_search_is_not_cached() {
+    let mut journey = Journey::new(Upstream::SearchResponses {
+        first: json!({"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}}}),
+        next: json!({"data":{"Page":{"characters":[{"id":2}]}}}),
+    })
+    .await;
+    let search = "Malformed upstream fixture";
+    for (name, key) in [("anime", "Anime"), ("character", "character:v2")] {
+        let response = journey
+            .dispatch(
+                command(name, USER, Some(search)),
+                Some(("Page", json!({"search": search}))),
+            )
+            .await;
+        assert!(content(&response).contains("couldn't find"));
+        let cached: Option<String> = tokio::task::spawn_blocking(move || {
+            let client = redis::Client::open(env::var(REDIS_URL).expect("runner Redis URL"))
+                .expect("Redis client");
+            redis::cmd("GET")
+                .arg(format!("{key}:{search}"))
+                .query(&mut client.get_connection().expect("Redis connection"))
+                .expect("query Redis key")
+        })
+        .await
+        .expect("Redis check task");
+        assert!(
+            cached.is_none(),
+            "malformed {name} response was cached: {cached:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable services; run scripts/qa.sh"]
+#[instrument]
+async fn malformed_anilist_cache_hits_are_replaced_and_reused() {
+    let anime: Value = serde_json::from_str(include_str!("fixtures/anilist/qa-anime.json"))
+        .expect("valid anime fixture");
+    let mut manga = anime.clone();
+    manga["data"]["Page"]["media"][0]["type"] = json!("MANGA");
+    manga["data"]["Page"]["media"][0]["siteUrl"] = json!("https://anilist.co/manga/900001");
+    let character = json!({"data":{"Page":{"characters":[{
+        "id": 900003, "name": {"full":"Fixture Hero"},
+        "siteUrl": "https://anilist.co/character/900003"
+    }]}}});
+    for (name, key, malformed, healthy, url) in [
+        (
+            "anime",
+            "Anime",
+            json!({"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}}}),
+            anime,
+            "https://anilist.co/anime/900001",
+        ),
+        (
+            "manga",
+            "Manga",
+            json!({"data":{"Page":{"media":[{"id":1,"type":"MANGA"}]}}}),
+            manga,
+            "https://anilist.co/manga/900001",
+        ),
+        (
+            "character",
+            "character:v2",
+            json!({"data":{"Page":{"characters":[{"id":1}]}}}),
+            character,
+            "https://anilist.co/character/900003",
+        ),
+    ] {
+        let mut journey = Journey::new(Upstream::SearchResponses {
+            first: healthy.clone(),
+            next: json!({"errors":[{"message":"Unexpected extra request"}]}),
+        })
+        .await;
+        let search = "Legacy cache fixture";
+        let cache_key = format!("{key}:{search}");
+        let seed_key = cache_key.clone();
+        tokio::task::spawn_blocking(move || {
+            let client = redis::Client::open(env::var(REDIS_URL).expect("runner Redis URL"))
+                .expect("Redis client");
+            redis::cmd("SETEX")
+                .arg(seed_key)
+                .arg(60)
+                .arg(malformed.to_string())
+                .query::<()>(&mut client.get_connection().expect("Redis connection"))
+                .expect("seed malformed Redis value");
+        })
+        .await
+        .expect("Redis seed task");
+
+        let recovered = journey
+            .dispatch(
+                command(name, USER, Some(search)),
+                Some(("Page", json!({"search": search}))),
+            )
+            .await;
+        assert_eq!(recovered["embeds"][0]["url"], url);
+        let (cached, ttl): (String, i64) = tokio::task::spawn_blocking(move || {
+            let client = redis::Client::open(env::var(REDIS_URL).expect("runner Redis URL"))
+                .expect("Redis client");
+            redis::pipe()
+                .get(&cache_key)
+                .ttl(&cache_key)
+                .query(&mut client.get_connection().expect("Redis connection"))
+                .expect("read Redis replacement and TTL")
+        })
+        .await
+        .expect("Redis check task");
+        assert_eq!(
+            serde_json::from_str::<Value>(&cached).expect("cached JSON"),
+            healthy
+        );
+        assert!(
+            (17_990..=18_000).contains(&ttl),
+            "expected normal TTL, got {ttl}"
+        );
+
+        let cached_hit = journey
+            .dispatch(command(name, OTHER_USER, Some(search)), None)
+            .await;
+        assert_eq!(cached_hit["embeds"][0]["url"], url);
+    }
 }
