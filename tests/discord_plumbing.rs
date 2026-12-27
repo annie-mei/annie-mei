@@ -13,6 +13,10 @@ use serenity::{
 };
 use tracing::instrument::WithSubscriber;
 
+// Both anime tests use the same tracing callsite. Keep the unsubscribed test
+// from registering it while the capture test's scoped subscriber is active.
+static ANIME_DELIVERY_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone, Default)]
 struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
@@ -70,6 +74,7 @@ async fn ping_fixture_routes_and_sends_interaction_callback() {
 
 #[tokio::test]
 async fn invalid_anime_fixture_defers_then_edits_original_response() {
+    let _delivery_test = ANIME_DELIVERY_TEST.lock().await;
     let interaction: Interaction =
         serde_json::from_str(include_str!("fixtures/interactions/anime-invalid.json"))
             .expect("fixture should deserialize as a Serenity interaction");
@@ -167,6 +172,7 @@ async fn invalid_anime_fixture_defers_then_edits_original_response() {
 
 #[tokio::test]
 async fn rejected_acknowledgement_cannot_send_a_final_reply() {
+    let _delivery_test = ANIME_DELIVERY_TEST.lock().await;
     let command = serde_json::from_str::<Interaction>(include_str!(
         "fixtures/interactions/anime-invalid.json"
     ))
