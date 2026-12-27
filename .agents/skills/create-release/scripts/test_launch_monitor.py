@@ -146,6 +146,15 @@ def automated_verification() -> dict:
     }
 
 
+def closeout_sample() -> dict:
+    return obs_sample("obs", observed_at="2026-12-15T20:36:05Z", window_start="2026-12-15T20:05:00Z",
+                      window_end="2026-12-15T20:35:00Z", traffic_kind="organic_discord_commands",
+                      running_service={"source": "bot-telemetry.yml", "captured_at": "2026-12-15T20:36:00Z",
+                                       "active": True, "invocation_id": INVOCATION_ID, "binary_sha256": BIN_SHA256},
+                      organic_delivery={"source": "amp_sentry_mcp", "release": "annie-mei@3.12.0", "invocation_id": INVOCATION_ID,
+                                        "window_start": "2026-12-15T20:02:00Z", "window_end": "2026-12-15T20:35:00Z", "counts": {}})
+
+
 class LaunchMonitorTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -224,16 +233,56 @@ class LaunchMonitorTests(unittest.TestCase):
                 if expected == 2:
                     self.assertEqual(report["state_status"], "observing", report)
 
+    def test_improper_running_revision_is_sticky_only_with_attributable_evidence(self) -> None:
+        now = "2026-12-15T20:06:00Z"
+        for field, wrong in [("observed_tag", "v3.11.4"), ("observed_version", "3.11.4"), ("observed_commit", SHA_KG)]:
+            with self.subTest(field=field):
+                self.start_probe_launch()
+                payload = automated_verification()
+                payload["running_revision"][field] = wrong
+                for bad_probe in [{"run_id": 999}, {"results": "not a verdict map"}]:
+                    code, report = self.cli("record-verification", now=now, payload={**payload, "release_probe": {**payload["release_probe"], **bad_probe}})
+                    self.assertEqual(code, 1)
+                    self.assertIn("error", report)
+                missing_probe = {"running_revision": payload["running_revision"]}
+                code, report = self.cli("record-verification", now=now, payload=missing_probe)
+                self.assertEqual((code, report["running_revision_status"], report["alerts"]), (2, "unknown", []))
+                code, report = self.cli("record-verification", now=now, payload=payload)
+                self.assertEqual((code, report["running_revision_status"]), (1, "failed"))
+                self.assertEqual(report["alerts"][0]["code"], "verification_failed")
+                self.assertEqual(self.cli("record-verification", now=now, payload=automated_verification())[0], 0)
+                sample = closeout_sample()
+                code, report = self.cli("observe", payload=sample, now=sample["observed_at"])
+                self.assertEqual((code, report["evaluation"]["verdict"]), (1, "regression"))
+
+    def test_client_checks_do_not_override_matching_delivery_failures(self) -> None:
+        now = "2026-12-15T20:06:00Z"
+        manual = verification("v3.12.0", INVOCATION_ID, commands=[
+            {"name": "anime", "status": "passed"}, {"name": "character", "status": "passed"},
+        ])
+        sample = closeout_sample()
+        evidence = sample.pop("organic_delivery")
+        sampled = sample["observed_at"]
+        evidence["counts"] = {"anime": {"ack": {"accepted": 1}, "reply": {"rejected": 1}}}
+        other_invocation = {**evidence, "invocation_id": "4" * 32}
+        for requires_delivery in (False, True):
+            with self.subTest(requires_delivery=requires_delivery):
+                self.start_probe_launch("client")
+                if requires_delivery:
+                    manual["running_revision"]["organic_delivery_supported"] = True
+                self.assertEqual(self.cli("record-verification", now=now, payload=manual)[0], 0)
+                self.assertEqual(self.cli("observe", now=sampled, payload=sample)[0], 2 if requires_delivery else 0)
+                code, report = self.cli("observe", now=sampled, payload={**sample, "observation_id": "other", "organic_delivery": other_invocation})
+                self.assertEqual((code, report["evaluation"]["verdict"]), (2, "unverified"))
+                code, report = self.cli("observe", now=sampled, payload={**sample, "observation_id": "rejected", "organic_delivery": evidence})
+                self.assertEqual((code, report["evaluation"]["verdict"]), (1, "regression"))
+                self.assertEqual(report["evaluation"]["organic_delivery"]["anime"]["reply"], "failed")
+
     def test_automatic_smoke_separates_health_from_live_delivery(self) -> None:
         self.start_probe_launch()
         self.assertEqual(self.cli("record-verification", payload=automated_verification(), now="2026-12-15T20:06:00Z")[0], 0)
-        until = "2026-12-15T20:35:00Z"
-        sampled = "2026-12-15T20:36:00Z"
-        sample = obs_sample("obs", observed_at=sampled, window_start="2026-12-15T20:05:00Z", window_end=until,
-                            traffic_kind="organic_discord_commands", running_service={"source": "bot-telemetry.yml", "captured_at": sampled,
-                                                                                      "active": True, "invocation_id": INVOCATION_ID, "binary_sha256": BIN_SHA256},
-                            organic_delivery={"source": "amp_sentry_mcp", "release": "annie-mei@3.12.0", "invocation_id": INVOCATION_ID,
-                                              "window_start": "2026-12-15T20:02:00Z", "window_end": until, "counts": {}})
+        sample = closeout_sample()
+        sampled = sample["observed_at"]
         for i, (override, expected) in enumerate([
             ({"telemetry_status": "unavailable"}, 2), ({"traffic_events": 0}, 2), ({"traffic_kind": "all_logs"}, 2),
             ({"running_service": None}, 2), ({}, 0),
@@ -245,6 +294,14 @@ class LaunchMonitorTests(unittest.TestCase):
         code, report = self.cli("observe", payload={**sample, "observation_id": "obs-missing-reply"}, now=sampled)
         self.assertEqual((code, report["evaluation"]["verdict"]), (2, "unverified"))
         self.assertTrue(any("counts do not agree" in reason for reason in report["evaluation"]["missing_evidence"]))
+        # A second in-window acknowledgement replied one second after the deadline.
+        sample["organic_delivery"]["counts"]["anime"]["reply"]["expected"] = 2
+        for query_end, expected in [("2026-12-15T20:36:01Z", 2), ("2026-12-15T20:35:02Z", 0)]:
+            with self.subTest(query_end=query_end):
+                sample["organic_delivery"]["queried_through"] = query_end
+                code, report = self.cli("observe", payload={**sample, "observation_id": query_end}, now=sampled)
+                self.assertEqual(code, expected, report)
+        self.assertEqual(report["evaluation"]["covered_intervals"], [[sample["window_start"], sample["window_end"]]])
         sample["organic_delivery"]["counts"] = {"anime": {"ack": {"accepted": 2}, "reply": {"expected": 1, "rejected": 1}}}
         code, report = self.cli("observe", payload=sample, now=sampled)
         self.assertEqual((code, report["evaluation"]["verdict"]), (1, "regression"))

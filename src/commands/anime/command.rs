@@ -78,7 +78,8 @@ pub fn handle_anime(
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
     let user = &interaction.user;
 
-    let Some(search_term) = defer_and_validate_search(&ctx.http, interaction).await else {
+    let Some((search_term, ack_at_ms)) = defer_and_validate_search(&ctx.http, interaction).await
+    else {
         return;
     };
 
@@ -105,6 +106,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             &ctx.http,
             interaction,
             "anime",
+            ack_at_ms,
             CommandResponse::Content(NSFW_NOT_ALLOWED.into()),
         )
         .await;
@@ -141,7 +143,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         title_preference,
     );
 
-    edit_search(&ctx.http, interaction, "anime", response).await;
+    edit_search(&ctx.http, interaction, "anime", ack_at_ms, response).await;
 }
 
 /// Defer the interaction and validate the required search option.
@@ -155,10 +157,8 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
 pub async fn defer_and_validate_search(
     http: &Http,
     interaction: &CommandInteraction,
-) -> Option<String> {
-    if !defer_search(http, interaction, "anime").await {
-        return None;
-    }
+) -> Option<(String, i64)> {
+    let ack_at_ms = defer_search(http, interaction, "anime").await?;
 
     let Some(serenity::all::CommandDataOptionValue::String(search_term)) =
         interaction.data.options.first().map(|opt| &opt.value)
@@ -166,7 +166,7 @@ pub async fn defer_and_validate_search(
         let response = CommandResponse::Content(
             "Tell me which anime to look up with `search:<name or AniList ID>`.".into(),
         );
-        edit_search(http, interaction, "anime", response).await;
+        edit_search(http, interaction, "anime", ack_at_ms, response).await;
         return None;
     };
 
@@ -174,11 +174,11 @@ pub async fn defer_and_validate_search(
         let response = CommandResponse::Content(format!(
             "I couldn't use that search: {err}. Try an anime title or AniList ID."
         ));
-        edit_search(http, interaction, "anime", response).await;
+        edit_search(http, interaction, "anime", ack_at_ms, response).await;
         return None;
     }
 
-    Some(search_term.clone())
+    Some((search_term.clone(), ack_at_ms))
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────

@@ -87,9 +87,9 @@ pub fn handle_character(
 
 #[instrument(name = "command.character.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    if !defer_search(&ctx.http, interaction, "character").await {
+    let Some(ack_at_ms) = defer_search(&ctx.http, interaction, "character").await else {
         return;
-    }
+    };
 
     let user = &interaction.user;
 
@@ -98,7 +98,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let response = CommandResponse::Content(
             "Tell me which character to look up with `search:<name or AniList ID>`.".into(),
         );
-        edit_search(&ctx.http, interaction, "character", response).await;
+        edit_search(&ctx.http, interaction, "character", ack_at_ms, response).await;
         return;
     };
 
@@ -106,7 +106,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let response = CommandResponse::Content(format!(
             "I couldn't use that search: {err}. Try a character name or AniList ID."
         ));
-        edit_search(&ctx.http, interaction, "character", response).await;
+        edit_search(&ctx.http, interaction, "character", ack_at_ms, response).await;
         return;
     }
 
@@ -135,6 +135,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             &ctx.http,
             interaction,
             "character",
+            ack_at_ms,
             CommandResponse::Content(NSFW_NOT_ALLOWED.into()),
         )
         .await;
@@ -143,7 +144,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
 
     let response = handle_character(character_result, allow_adult_media, allow_spoilers);
 
-    edit_search(&ctx.http, interaction, "character", response).await;
+    edit_search(&ctx.http, interaction, "character", ack_at_ms, response).await;
 }
 
 #[cfg(test)]

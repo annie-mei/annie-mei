@@ -23,6 +23,7 @@ REPOSITORY = "annie-mei/annie-mei"
 SENTRY_ORG = "annie-mei"
 SENTRY_PROJECT = "annie-mei"
 OBSERVATION_MINUTES = 30
+REPLY_GRACE = timedelta(minutes=1)
 MAX_REPAIRS = 2
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -471,12 +472,13 @@ def cmd_ingest_event(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     return {"action": "ingest-event", "disposition": "tracked", "deployment_key": dep_key, "role": dep["role"], "deployment_status": dep["status"], "state_status": state["status"], "observation_deadline_at": dep["observation_deadline_at"], "repairs_attempted": state["repairs_attempted"], "recovery": recovery, "alerts": alerts}, 0
 
 
-def verify_release_probe(dep: dict, payload: dict, now: datetime, failures: list[str], unknowns: list[str]) -> None:
+def verify_release_probe(dep: dict, payload: dict, now: datetime, rev_failed: bool,
+                         failures: list[str], unknowns: list[str]) -> bool:
     probe = payload.get("release_probe")
     rev = payload.get("running_revision")
     if not isinstance(probe, dict) or not isinstance(rev, dict):
         unknowns.append("Missing attributable release_probe or running_revision evidence")
-        return
+        return False
     invocation = probe.get("invocation_id")
     digest = norm_sha256(probe.get("binary_sha256"))
     if (
@@ -484,18 +486,23 @@ def verify_release_probe(dep: dict, payload: dict, now: datetime, failures: list
         or invocation != rev.get("invocation_id")
         or not digest
         or not is_uint(probe.get("run_id")) or probe["run_id"] != dep["run_id"]
-        or probe.get("commit") != dep["commit"] or rev.get("observed_commit") != dep["commit"]
-        or probe.get("tag") != dep["tag"] or rev.get("observed_tag") != dep["tag"]
-        or probe.get("version") != dep["tag"][1:] or rev.get("observed_version") != dep["tag"][1:]
+        or probe.get("commit") != dep["commit"] or probe.get("tag") != dep["tag"]
+        or probe.get("version") != dep["tag"][1:]
     ):
         raise MonitorError("Release probe does not match the running revision, deployment run, and invocation")
     captured = parse_ts(probe.get("captured_at"), "release_probe.captured_at")
     if not dep.get("completed_at") or not parse_ts(dep["started_at"]) <= captured <= min(now, parse_ts(dep["completed_at"])):
         raise MonitorError("Release probe is outside the completed workflow run")
-    if dep.get("probe_finished"):
-        raise MonitorError("Duplicate release probe evidence for this deployment")
     if dep.get("release_probe") is not None and probe != dep["release_probe"]:
         raise MonitorError("Cannot replace the collected probe for this deployment")
+    if dep.get("probe_finished") and not (rev_failed and not dep["regression_locked"]):
+        raise MonitorError("Duplicate release probe evidence for this deployment")
+    results = probe.get("results")
+    if (not isinstance(probe.get("gateway_ready"), bool)
+        or probe.get("registration") not in ("passed", "mismatched", "failed", "unverified")
+        or not isinstance(results, dict) or results.keys() - PROBED_COMMANDS
+        or any(status not in ("passed", "mismatched", "unverified") for status in results.values())):
+        raise MonitorError("Malformed release probe verdicts")
     qa = payload.get("qa")
     if not isinstance(qa, dict) or (
         qa.get("commit") != dep["commit"] or qa.get("workflow") != "qa.yml"
@@ -508,9 +515,6 @@ def verify_release_probe(dep: dict, payload: dict, now: datetime, failures: list
         failures.append("Discord command registration failed or did not match the catalog")
     elif probe.get("registration") != "passed":
         unknowns.append("Discord command registration is unverified")
-    results = probe.get("results")
-    if not isinstance(results, dict):
-        results = {}
     if results.keys() != PROBED_COMMANDS:
         unknowns.append("Release probe did not report exactly the three expected commands")
     for command in sorted(PROBED_COMMANDS):
@@ -523,7 +527,7 @@ def verify_release_probe(dep: dict, payload: dict, now: datetime, failures: list
     dep["release_probe"] = probe
     dep["probe_invocation_id"] = invocation
     dep["probe_binary_sha256"] = digest
-    dep["probe_finished"] = bool(failures) or (not unknowns and rev.get("startup_ready") is True)
+    return True
 
 
 def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -531,8 +535,10 @@ def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], i
     path = Path(args.state)
     state = read_json(path)
     dep = active_dep(state, args.deployment)
+    automated = dep.get("smoke_mode") == "automated_backend"
     payload = read_json(args.input)
     rev_fail, rev_unk, smk_fail, smk_unk = [], [], [], []
+    invocation = None
     rev = payload.get("running_revision")
     if not isinstance(rev, dict):
         rev_unk.append("Missing running_revision evidence")
@@ -546,17 +552,29 @@ def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], i
             rev_fail.append(f"Running tag mismatch: expected {dep['tag']}, got {obs_tag!r}")
         if has_v and obs_ver != dep["tag"][1:]:
             rev_fail.append(f"Running version mismatch: expected {dep['tag'][1:]}, got {obs_ver!r}")
+        if automated:
+            if not has_t or not has_v:
+                rev_unk.append("Automated smoke requires both observed_tag and observed_version")
+            commit = rev.get("observed_commit")
+            if not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
+                rev_unk.append("Automated smoke requires a valid observed_commit")
+            elif commit != dep["commit"]:
+                rev_fail.append(f"Running commit mismatch: expected {dep['commit']}, got {commit}")
         if rev.get("startup_ready") is False:
             rev_fail.append("Startup readiness failed")
         elif rev.get("startup_ready") is not True:
             rev_unk.append("Missing startup_ready confirmation")
-        if not isinstance(rev.get("invocation_id"), str) or not rev["invocation_id"].strip():
+        invocation = rev.get("invocation_id")
+        if not isinstance(invocation, str) or not invocation.strip():
             rev_unk.append("Missing systemd InvocationID")
-    rev_st = "failed" if rev_fail else ("unknown" if rev_unk else "verified")
 
     smoke = payload.get("smoke_tests")
-    if dep.get("smoke_mode") == "automated_backend":
-        verify_release_probe(dep, payload, now, smk_fail, smk_unk)
+    if automated:
+        if verify_release_probe(dep, payload, now, bool(rev_fail), smk_fail, smk_unk):
+            dep["probe_finished"] = bool(smk_fail) or not (smk_unk or rev_fail or rev_unk)
+        else:
+            rev_unk.append("Running revision readback is not attributable to the deployment probe")
+            rev_fail.clear()
     elif not isinstance(smoke, dict):
         smk_unk.append("Missing smoke_tests evidence")
     else:
@@ -581,9 +599,13 @@ def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], i
             miss = sorted(set(state.get("affected_commands") or []) - seen)
             if miss:
                 smk_unk.append(f"Missing smoke tests for affected commands: {', '.join(miss)}")
+    rev_st = "failed" if rev_fail else ("unknown" if rev_unk else "verified")
     smk_st = "failed" if smk_fail else ("unverified" if smk_unk else "passed")
 
-    dep["running_revision_verification"] = {"status": rev_st, "recorded_at": fmt_ts(now), "reasons": rev_fail, "unknowns": rev_unk}
+    if rev_st == "verified" and rev.get("organic_delivery_supported") is True:
+        dep["organic_delivery_required"] = True
+    dep["running_revision_verification"] = {"status": rev_st, "recorded_at": fmt_ts(now), "reasons": rev_fail,
+                                           "unknowns": rev_unk, "invocation_id": invocation if rev_st == "verified" else None}
     dep["smoke_evidence"] = {"status": smk_st, "recorded_at": fmt_ts(now), "reasons": smk_fail, "unknowns": smk_unk}
     alerts: list[dict[str, Any]] = []
     if rev_st == "failed" or smk_st == "failed":
@@ -604,10 +626,11 @@ def cmd_record_verification(args: argparse.Namespace) -> tuple[dict[str, Any], i
 def evaluate_organic_delivery(dep: dict, sample: dict, deadline: datetime, observed_at: datetime,
                               issues: list[str], missing: list[str]) -> dict:
     evidence = sample.get("organic_delivery")
+    invocation = dep.get("probe_invocation_id") or (dep.get("running_revision_verification") or {}).get("invocation_id")
     report = {command: {"ack": "unverified", "reply": "unverified"} for command in sorted(PROBED_COMMANDS)}
     if not isinstance(evidence, dict) or (
         evidence.get("source") != "amp_sentry_mcp" or evidence.get("release") != dep["sentry_release"]
-        or not dep.get("probe_invocation_id") or evidence.get("invocation_id") != dep["probe_invocation_id"]
+        or not invocation or evidence.get("invocation_id") != invocation
     ):
         missing.append("Organic reply evidence is unavailable or does not match the running invocation")
         return report
@@ -615,7 +638,10 @@ def evaluate_organic_delivery(dep: dict, sample: dict, deadline: datetime, obser
         start = parse_ts(evidence.get("window_start"), "organic_delivery.window_start")
         end = parse_ts(evidence.get("window_end"), "organic_delivery.window_end")
         if start != parse_ts(dep["started_at"]) or not start < end <= min(observed_at, deadline):
-            raise MonitorError("Organic reply query must cover the pinned run up to the elapsed observation window")
+            raise MonitorError("Organic acknowledgement window must cover the pinned run up to the elapsed observation window")
+        query_end = parse_ts(evidence.get("queried_through", evidence.get("window_end")), "organic_delivery.queried_through")
+        if not end <= query_end <= min(observed_at, deadline + REPLY_GRACE):
+            raise MonitorError("Organic reply query exceeds the elapsed window or the one-minute reply grace period")
     except MonitorError as err:
         missing.append(str(err))
         return report
@@ -692,28 +718,29 @@ def cmd_observe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     if sample.get("restarted_unexpectedly") is True:
         issues.append("Bot restarted unexpectedly during observation window")
     organic_delivery = None
-    if dep.get("smoke_mode") == "automated_backend":
+    automated = dep.get("smoke_mode") == "automated_backend"
+    if automated or dep.get("organic_delivery_required") or "organic_delivery" in sample:
         organic_delivery = evaluate_organic_delivery(dep, sample, deadline, observed_at, issues, missing)
-        if observed_at >= deadline:
-            running = sample.get("running_service")
-            if not isinstance(running, dict) or running.get("source") != "bot-telemetry.yml":
-                missing.append("Missing post-window service readback")
-            else:
-                try:
-                    checked_at = parse_ts(running.get("captured_at"), "running_service.captured_at")
-                    if not deadline <= checked_at <= observed_at:
-                        raise MonitorError("Service readback must follow the observation window")
-                    observed_id, observed_digest = running.get("invocation_id"), norm_sha256(running.get("binary_sha256"))
-                    if running.get("active") is False:
-                        bot_down = True
-                        issues.append("Bot service is inactive at closeout")
-                    elif (running.get("active") is not True or not dep.get("probe_binary_sha256")
-                          or not isinstance(observed_id, str) or not INVOCATION_RE.fullmatch(observed_id) or not observed_digest):
-                        missing.append("Service readback is incomplete")
-                    elif (observed_id, observed_digest) != (dep["probe_invocation_id"], dep["probe_binary_sha256"]):
-                        issues.append("Service no longer matches the verified invocation and deployed binary")
-                except MonitorError as err:
-                    missing.append(str(err))
+    if automated and observed_at >= deadline:
+        running = sample.get("running_service")
+        if not isinstance(running, dict) or running.get("source") != "bot-telemetry.yml":
+            missing.append("Missing post-window service readback")
+        else:
+            try:
+                checked_at = parse_ts(running.get("captured_at"), "running_service.captured_at")
+                if not deadline <= checked_at <= observed_at:
+                    raise MonitorError("Service readback must follow the observation window")
+                observed_id, observed_digest = running.get("invocation_id"), norm_sha256(running.get("binary_sha256"))
+                if running.get("active") is False:
+                    bot_down = True
+                    issues.append("Bot service is inactive at closeout")
+                elif (running.get("active") is not True or not dep.get("probe_binary_sha256")
+                      or not isinstance(observed_id, str) or not INVOCATION_RE.fullmatch(observed_id) or not observed_digest):
+                    missing.append("Service readback is incomplete")
+                elif (observed_id, observed_digest) != (dep["probe_invocation_id"], dep["probe_binary_sha256"]):
+                    issues.append("Service no longer matches the verified invocation and deployed binary")
+            except MonitorError as err:
+                missing.append(str(err))
 
     base_eval = state["predeploy"]["baseline_evaluation"]
     baseline = state["predeploy"].get("sentry_baseline") or {}

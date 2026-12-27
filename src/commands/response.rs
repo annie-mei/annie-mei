@@ -19,6 +19,8 @@ use serenity::{
 };
 use tracing::{info, instrument};
 
+use crate::utils::statics::INVOCATION_ID;
+
 /// The intended response from a slash-command handler.
 ///
 /// Adapters inspect this value and translate it into the correct Serenity call
@@ -50,14 +52,16 @@ pub(super) async fn defer_search(
     http: &Http,
     interaction: &CommandInteraction,
     command: &'static str,
-) -> bool {
+) -> Option<i64> {
     let result = interaction.defer(http).await;
+    let ack_at_ms = chrono::Utc::now().timestamp_millis();
     record_delivery(
         command,
         "ack",
         result.as_ref().err().map_or("accepted", delivery_error),
+        ack_at_ms,
     );
-    result.is_ok()
+    result.ok().map(|()| ack_at_ms)
 }
 
 #[instrument(skip(http, interaction, response))]
@@ -65,6 +69,7 @@ pub(super) async fn edit_search(
     http: &Http,
     interaction: &CommandInteraction,
     command: &'static str,
+    ack_at_ms: i64,
     response: CommandResponse,
 ) {
     let (edit, expected_embed) = match response {
@@ -79,7 +84,7 @@ pub(super) async fn edit_search(
         Ok(_) => "fallback",
         Err(error) => delivery_error(&error),
     };
-    record_delivery(command, "reply", outcome);
+    record_delivery(command, "reply", outcome, ack_at_ms);
 }
 
 #[instrument(skip_all)]
@@ -92,12 +97,14 @@ fn delivery_error(error: &serenity::Error) -> &'static str {
 }
 
 #[instrument(skip_all)]
-fn record_delivery(command: &str, stage: &str, outcome: &str) {
+fn record_delivery(command: &str, stage: &str, outcome: &str, ack_at_ms: i64) {
     // Do not attach the interaction span, which has user-level context.
-    let invocation = std::env::var("INVOCATION_ID").unwrap_or_default();
+    // Both stages use the same acknowledgement time so a later reply can
+    // count toward that window without logging an interaction identifier.
+    let invocation = std::env::var(INVOCATION_ID).unwrap_or_default();
     info!(target: "annie_mei_delivery", parent: None,
         release = concat!("annie-mei@", env!("CARGO_PKG_VERSION")),
-        invocation_id = invocation.as_str(), command, stage, outcome, "organic_discord_delivery"
+        invocation_id = invocation.as_str(), command, stage, outcome, ack_at_ms, "organic_discord_delivery"
     );
 }
 

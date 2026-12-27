@@ -75,9 +75,9 @@ pub fn handle_manga(
 
 #[instrument(name = "command.manga.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    if !defer_search(&ctx.http, interaction, "manga").await {
+    let Some(ack_at_ms) = defer_search(&ctx.http, interaction, "manga").await else {
         return;
-    }
+    };
 
     let user = &interaction.user;
 
@@ -88,7 +88,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let response = CommandResponse::Content(
             "Tell me which manga to look up with `search:<name or AniList ID>`.".into(),
         );
-        edit_search(&ctx.http, interaction, "manga", response).await;
+        edit_search(&ctx.http, interaction, "manga", ack_at_ms, response).await;
         return;
     };
     let search_term = search_term.clone();
@@ -97,7 +97,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let response = CommandResponse::Content(format!(
             "I couldn't use that search: {err}. Try a manga title or AniList ID."
         ));
-        edit_search(&ctx.http, interaction, "manga", response).await;
+        edit_search(&ctx.http, interaction, "manga", ack_at_ms, response).await;
         return;
     }
 
@@ -124,6 +124,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             &ctx.http,
             interaction,
             "manga",
+            ack_at_ms,
             CommandResponse::Content(NSFW_NOT_ALLOWED.into()),
         )
         .await;
@@ -160,7 +161,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         title_preference,
     );
 
-    edit_search(&ctx.http, interaction, "manga", response).await;
+    edit_search(&ctx.http, interaction, "manga", ack_at_ms, response).await;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────

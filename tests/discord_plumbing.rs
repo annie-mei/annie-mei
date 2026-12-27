@@ -1,3 +1,9 @@
+use std::{
+    io::{self, Write},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
 use annie_mei::commands::{BotCommand, anime, ping};
 use httpmock::{Method::PATCH, Method::POST, MockServer};
 use serde_json::json;
@@ -5,6 +11,20 @@ use serenity::{
     http::HttpBuilder,
     model::{application::Interaction, id::ApplicationId},
 };
+use tracing::instrument::WithSubscriber;
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("log capture lock").write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[tokio::test]
 async fn ping_fixture_routes_and_sends_interaction_callback() {
@@ -85,7 +105,9 @@ async fn invalid_anime_fixture_defers_then_edits_original_response() {
                 .json_body(json!({
                     "content": "I couldn't use that search: Input must not be empty. Try an anime title or AniList ID."
                 }));
-            then.status(200).json_body(json!({}));
+            then.delay(Duration::from_millis(50))
+                .status(404)
+                .json_body(json!({"message": "Unknown interaction", "code": 10062}));
         })
         .await;
     let http = HttpBuilder::new("synthetic-bot-token")
@@ -94,11 +116,53 @@ async fn invalid_anime_fixture_defers_then_edits_original_response() {
         .ratelimiter_disabled(true)
         .build();
 
-    let search_term = anime::command::defer_and_validate_search(&http, &command).await;
+    let captured = LogCapture::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let search_term = anime::command::defer_and_validate_search(&http, &command)
+        .with_subscriber(subscriber)
+        .await;
 
     assert_eq!(search_term, None);
     defer.assert_async().await;
     edit.assert_async().await;
+
+    let bytes = captured.0.lock().expect("log capture lock");
+    let logs = std::str::from_utf8(&bytes).expect("UTF-8 logs");
+    let deliveries: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("organic_discord_delivery"))
+        .collect();
+    assert_eq!(deliveries.len(), 2, "{logs}");
+    assert!(
+        deliveries[0].contains("stage=\"ack\" outcome=\"accepted\""),
+        "{logs}"
+    );
+    assert!(
+        deliveries[1].contains("stage=\"reply\" outcome=\"rejected\""),
+        "{logs}"
+    );
+    let cohort_times: Vec<i64> = deliveries
+        .iter()
+        .map(|line| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix("ack_at_ms="))
+                .expect("acknowledgement timestamp")
+                .parse()
+                .expect("epoch milliseconds")
+        })
+        .collect();
+    assert_eq!(cohort_times[0], cohort_times[1], "{logs}");
+    assert!(
+        deliveries
+            .iter()
+            .all(|line| !line.contains("synthetic-anime-token")
+                && !line.contains("200000000000000001")),
+        "{logs}"
+    );
 }
 
 #[tokio::test]
