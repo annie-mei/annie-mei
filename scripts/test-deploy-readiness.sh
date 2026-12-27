@@ -490,8 +490,9 @@ assert_contains "$c14/deploy/mei.jpg" "old-image"
 assert_contains "$c14/deploy/VERSION" "v3.2.0"
 assert_contains "$c14/state/running" "running"
 
-# 15. Pinned rollback metadata verification: tag commit + SHA256 inputs required and checked
+# 15. Release metadata verification for normal deploys and pinned rollbacks
 meta_dir="$temp_dir/meta"
+printf '%s\n' "$meta_dir" > "$temp_dir/current"
 mkdir -p "$meta_dir"
 git -C "$meta_dir" init --quiet
 git -C "$meta_dir" config user.email test@example.com
@@ -501,7 +502,6 @@ printf '[package]\nname = "annie-mei"\nversion = "3.11.1"\n' > "$meta_dir/Cargo.
 git -C "$meta_dir" add Cargo.toml
 git -C "$meta_dir" commit --quiet -m "release v3.11.1"
 kg_sha="$(git -C "$meta_dir" rev-parse HEAD)"
-git -C "$meta_dir" -c tag.gpgSign=false tag v3.11.1 "$kg_sha"
 bin_hash="1111111111111111111111111111111111111111111111111111111111111111"
 img_hash="2222222222222222222222222222222222222222222222222222222222222222"
 
@@ -525,6 +525,36 @@ test "$status" -eq 0
 assert_contains "$meta_dir/out" "is_release=false"
 assert_contains "$meta_dir/out" "operation=deploy"
 
+# An explicit tag ref must exist; a same-named branch at HEAD is not enough.
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="refs/tags/v3.11.1" INPUT_OPERATION="deploy")
+assert_contains "$meta_dir/stdout.log" "refs/tags/v3.11.1 could not be resolved"
+test "$status" -ne 0
+test ! -s "$meta_dir/out"
+
+git -C "$meta_dir" branch v3.11.1 "$kg_sha"
+# Even a branch with the requested qualified name can't stand in for a tag ref.
+git -C "$meta_dir" branch refs/tags/v3.11.1 "$kg_sha"
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="deploy")
+assert_contains "$meta_dir/stdout.log" "refs/tags/v3.11.1 could not be resolved"
+test "$status" -ne 0
+test ! -s "$meta_dir/out"
+
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="refs/heads/v3.11.1" INPUT_OPERATION="deploy")
+test "$status" -eq 0
+assert_contains "$meta_dir/out" "is_release=false"
+
+git -C "$meta_dir" -c tag.gpgSign=false tag v3.11.1 "$kg_sha"
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="deploy")
+test "$status" -eq 0
+assert_contains "$meta_dir/out" "is_release=true"
+assert_contains "$meta_dir/out" "tag_name=v3.11.1"
+
+git -C "$meta_dir" -c tag.gpgSign=false tag v3.11.2 "$kg_sha"
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.2" INPUT_OPERATION="deploy")
+assert_contains "$meta_dir/stdout.log" "does not match Cargo.toml version"
+test "$status" -ne 0
+test ! -s "$meta_dir/out"
+
 status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="rollback" \
   INPUT_ROLLBACK_COMMIT="$kg_sha" INPUT_ROLLBACK_BINARY_SHA256="$bin_hash" INPUT_ROLLBACK_IMAGE_SHA256="$img_hash")
 test "$status" -eq 0
@@ -544,6 +574,22 @@ status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERA
   INPUT_ROLLBACK_COMMIT="$kg_sha" INPUT_ROLLBACK_BINARY_SHA256="not-a-sha" INPUT_ROLLBACK_IMAGE_SHA256="$img_hash")
 test "$status" -ne 0
 assert_contains "$meta_dir/stdout.log" "64-character lowercase SHA256 digests"
+
+# Replace the lightweight fixture tag with an annotated tag at the same commit.
+git -C "$meta_dir" -c tag.gpgSign=false tag --force --annotate v3.11.1 -m 'release v3.11.1' "$kg_sha" >/dev/null
+for ref in v3.11.1 refs/tags/v3.11.1; do
+  status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="$ref" INPUT_OPERATION="deploy")
+  test "$status" -eq 0
+  assert_contains "$meta_dir/out" "is_release=true"
+  assert_contains "$meta_dir/out" "tag_name=v3.11.1"
+done
+
+# Keep Cargo.toml identical so only tag-to-checkout verification can reject this.
+git -C "$meta_dir" commit --quiet --allow-empty -m 'different checkout, same version'
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="deploy")
+assert_contains "$meta_dir/stdout.log" "does not match checkout"
+test "$status" -ne 0
+test ! -s "$meta_dir/out"
 
 # 16. Rollback asset download verifies SHA256 digests for both annie-mei and mei.jpg and rejects tampering
 dl_dir="$temp_dir/rollback-dl"
