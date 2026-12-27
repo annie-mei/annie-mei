@@ -639,7 +639,6 @@ printf '#!/bin/bash\ncase "$1" in\n  --version) echo "annie-mei 3.3.0";;\n  rele
 digest=$(sha256sum "$probe_dir/deploy/annie-mei" | awk '{print $1}')
 invocation=abcdef0123456789abcdef0123456789
 printf '%s\n' "$invocation" > "$probe_dir/state/invocation_id"
-printf 'annie_mei_readiness: Global command registration: passed\n' > "$probe_dir/state/journal_$invocation.log"
 cat > "$probe_dir/bin/ps" <<'EOF'
 #!/bin/bash
 printf '9001\n9002\n'
@@ -663,10 +662,16 @@ run_probe() (
   export MOCK_STATE_DIR="$probe_dir/state" MOCK_CALL_LOG="$probe_dir/calls.log" PROBE_DIGEST="$digest"
   bash "$probe_script" v3.3.0 "$kg_sha" "$1" "$digest" 200
 )
+printf 'annie_mei_readiness: Global command registration: %s\n' passed passed > "$probe_dir/state/journal_$invocation.log"
 run_probe "$invocation" > "$probe_dir/stdout.log"
 assert_contains "$probe_dir/stdout.log" '"registration":"passed"'
 assert_contains "$probe_dir/stdout.log" '"character":"passed"'
 assert_contains "$probe_dir/stdout.log" "\"invocation_id\":\"$invocation\""
+for verdict in mismatched failed; do
+  printf 'annie_mei_readiness: Global command registration: %s\n' passed "$verdict" passed > "$probe_dir/state/journal_$invocation.log"
+  run_probe "$invocation" > "$probe_dir/stdout.log"
+  assert_contains "$probe_dir/stdout.log" "\"registration\":\"$verdict\""
+done
 if MOCK_RUNNING_DIGEST=wrong run_probe "$invocation" || run_probe 0123456789abcdef0123456789abcdef; then
   echo 'Release smoke evidence unexpectedly accepted a different binary or invocation' >&2
   exit 1

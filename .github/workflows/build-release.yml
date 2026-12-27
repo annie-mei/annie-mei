@@ -581,7 +581,7 @@ jobs:
             version=$(env -i ./annie-mei --version)
             [[ "$version" == "annie-mei ${tag#v}" ]]
             registration=$(sudo journalctl -u "$service" "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat \
-              | sed -nE 's/^.*annie_mei_readiness.*Global command registration: (passed|failed|mismatched)$/\1/p')
+              | sed -nE 's/^.*annie_mei_readiness.*Global command registration: (passed|failed|mismatched)$/\1/p' | sort -u)
             case "$registration" in
               *failed*) registration=failed ;;
               *mismatched*) registration=mismatched ;;
