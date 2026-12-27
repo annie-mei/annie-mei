@@ -2,7 +2,7 @@ use crate::{
     commands::{
         context::CommandContext,
         input_validation::validate_search_term,
-        response::CommandResponse,
+        response::{CommandResponse, defer_search, edit_search},
         traits::{AniListSource, CharacterDataSource},
     },
     models::anilist_character::Character,
@@ -15,10 +15,7 @@ use crate::{
 
 use serde_json::json;
 use serenity::{
-    all::{
-        CommandDataOption, CommandDataOptionValue, CommandInteraction, CreateCommandOption,
-        EditInteractionResponse,
-    },
+    all::{CommandDataOption, CommandDataOptionValue, CommandInteraction, CreateCommandOption},
     builder::CreateCommand,
     model::application::CommandOptionType,
 };
@@ -90,23 +87,26 @@ pub fn handle_character(
 
 #[instrument(name = "command.character.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    let _ = interaction.defer(&ctx.http).await;
+    if !defer_search(&ctx.http, interaction, "character").await {
+        return;
+    }
 
     let user = &interaction.user;
 
     let Some((search_term, allow_spoilers)) = parse_character_options(&interaction.data.options)
     else {
-        let builder = EditInteractionResponse::new()
-            .content("Tell me which character to look up with `search:<name or AniList ID>`.");
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let response = CommandResponse::Content(
+            "Tell me which character to look up with `search:<name or AniList ID>`.".into(),
+        );
+        edit_search(&ctx.http, interaction, "character", response).await;
         return;
     };
 
     if let Err(err) = validate_search_term(&search_term) {
-        let builder = EditInteractionResponse::new().content(format!(
+        let response = CommandResponse::Content(format!(
             "I couldn't use that search: {err}. Try a character name or AniList ID."
         ));
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        edit_search(&ctx.http, interaction, "character", response).await;
         return;
     }
 
@@ -131,27 +131,19 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         && character.media_is_all_adult()
         && !allow_adult_media
     {
-        let builder = EditInteractionResponse::new().content(NSFW_NOT_ALLOWED);
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        edit_search(
+            &ctx.http,
+            interaction,
+            "character",
+            CommandResponse::Content(NSFW_NOT_ALLOWED.into()),
+        )
+        .await;
         return;
     }
 
     let response = handle_character(character_result, allow_adult_media, allow_spoilers);
 
-    let _result = match response {
-        CommandResponse::Content(text) => {
-            let builder = EditInteractionResponse::new().content(text);
-            interaction.edit_response(&ctx.http, builder).await
-        }
-        CommandResponse::Embed(embed) => {
-            let builder = EditInteractionResponse::new().embed(*embed);
-            interaction.edit_response(&ctx.http, builder).await
-        }
-        CommandResponse::Message(text) => {
-            let builder = EditInteractionResponse::new().content(text);
-            interaction.edit_response(&ctx.http, builder).await
-        }
-    };
+    edit_search(&ctx.http, interaction, "character", response).await;
 }
 
 #[cfg(test)]

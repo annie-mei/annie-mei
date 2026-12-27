@@ -45,6 +45,7 @@ jobs:
       is_release: ${{ steps.release-meta.outputs.is_release }}
       tag_name: ${{ steps.release-meta.outputs.tag_name }}
       operation: ${{ steps.release-meta.outputs.operation }}
+      release_commit: ${{ steps.release-meta.outputs.release_commit }}
       rollback_binary_sha256: ${{ steps.release-meta.outputs.rollback_binary_sha256 }}
       rollback_image_sha256: ${{ steps.release-meta.outputs.rollback_image_sha256 }}
     env:
@@ -151,6 +152,7 @@ jobs:
           echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
           echo "is_release=${is_release}" >> "$GITHUB_OUTPUT"
           echo "operation=${operation}" >> "$GITHUB_OUTPUT"
+          echo "release_commit=$(git rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
           echo "rollback_binary_sha256=${rollback_binary_sha256}" >> "$GITHUB_OUTPUT"
           echo "rollback_image_sha256=${rollback_image_sha256}" >> "$GITHUB_OUTPUT"
       - name: Install Rust
@@ -343,10 +345,12 @@ jobs:
       - name: Copy binary to server
         run: scp annie-mei mei.jpg oci-via-cloudflare:/opt/annie-mei/annie-mei.new/
       - name: Restart service
+        id: restart
         env:
           RELEASE_TAG: ${{ needs.build.outputs.tag_name }}
         run: |
-          ssh oci-via-cloudflare bash -s -- "$RELEASE_TAG" <<'EOF'
+          set -euo pipefail
+          ssh oci-via-cloudflare bash -s -- "$RELEASE_TAG" <<'EOF' | tee "$RUNNER_TEMP/annie-startup.log"
             set -euo pipefail
 
             release_tag="${1:?missing release tag}"
@@ -527,7 +531,68 @@ jobs:
             trap - ERR
             rm -f annie-mei.backup VERSION.backup mei.jpg.backup
           EOF
+          invocation=$(sed -nE 's/^Service .* is ready \(active, migrations complete, Discord connected; invocation ([0-9a-f]{32})\)$/\1/p' "$RUNNER_TEMP/annie-startup.log")
+          if [[ "$invocation" =~ ^[0-9a-f]{32}$ ]]; then
+            printf 'invocation_id=%s\n' "$invocation" >> "$GITHUB_OUTPUT"
+          fi
       - name: Verify /healthz over Cloudflare
         run: |
           curl --fail --silent --show-error --retry 6 --retry-delay 5 "https://${{ secrets.AUTH_HEALTHZ_HOSTNAME }}/healthz" > healthz.json
           python3 -c 'import json; from pathlib import Path; payload = json.loads(Path("healthz.json").read_text()); assert payload.get("status") == "healthy", f"Unexpected health payload: {payload}"; print("Cloudflare health check passed")'
+      - name: Collect deployed release smoke evidence
+        if: needs.build.outputs.operation == 'deploy'
+        # Missing probe evidence blocks the smoke gate, not startup. An AniList
+        # outage must not roll back a running service or label it down.
+        continue-on-error: true
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag_name }}
+          RELEASE_COMMIT: ${{ needs.build.outputs.release_commit }}
+          STARTUP_INVOCATION: ${{ steps.restart.outputs.invocation_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ && "$STARTUP_INVOCATION" =~ ^[0-9a-f]{32}$ ]]
+          digest=$(sha256sum ./annie-mei)
+          ssh oci-via-cloudflare bash -s -- "$RELEASE_TAG" "$RELEASE_COMMIT" "$STARTUP_INVOCATION" "${digest%% *}" "$GITHUB_RUN_ID" <<'EOF'
+            set -euo pipefail
+            tag=$1 commit=$2 invocation=$3 digest=$4 run_id=$5
+            service="${DEPLOY_SERVICE_NAME:-annie-mei}"
+            cd "${DEPLOY_DIR:-/opt/annie-mei}"
+
+            verify_running() {
+              [[ "$(sudo systemctl is-active "$service")" == active ]]
+              [[ "$(sudo systemctl show -p InvocationID --value "$service")" == "$invocation" ]]
+              # MainPID can be a launcher. Scope the real executable to this
+              # service's cgroup, as the read-only telemetry workflow does.
+              local group candidate pid=''
+              group=$(sudo systemctl show -p ControlGroup --value "$service")
+              [[ "$group" == /* && "$group" != / ]]
+              while read -r candidate; do
+                if sudo awk -F: -v group="$group" '$3 == group || index($3, group "/") == 1 { found=1 } END { exit !found }' "/proc/$candidate/cgroup"; then
+                  [[ -z "$pid" ]]
+                  pid=$candidate
+                fi
+              done < <(ps -C annie-mei -o pid=)
+              [[ -n "$pid" ]]
+              printf '%s  %s\n' "$digest" "/proc/$pid/exe" | sudo sha256sum --check --strict --status
+              printf '%s  %s\n' "$digest" './annie-mei' | sha256sum --check --strict --status
+            }
+
+            verify_running
+            version=$(env -i ./annie-mei --version)
+            [[ "$version" == "annie-mei ${tag#v}" ]]
+            registration=$(sudo journalctl -u "$service" "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat \
+              | sed -nE 's/^.*annie_mei_readiness.*Global command registration: (passed|failed|mismatched)$/\1/p')
+            case "$registration" in
+              *failed*) registration=failed ;;
+              *mismatched*) registration=mismatched ;;
+              passed) ;;
+              *) registration=unverified ;;
+            esac
+            # Older releases may not have the probe CLI; record no verdicts in that case.
+            if ! results=$(timeout 35s env -i ./annie-mei release-smoke 2>/dev/null) || [[ -z "$results" ]]; then
+              results='{}'
+            fi
+            verify_running
+            printf 'ANNIE_RELEASE_PROBE {"run_id":%s,"commit":"%s","invocation_id":"%s","binary_sha256":"%s","tag":"%s","version":"%s","gateway_ready":true,"registration":"%s","captured_at":"%s","results":%s}\n' \
+              "$run_id" "$commit" "$invocation" "$digest" "$tag" "${tag#v}" "$registration" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$results"
+          EOF

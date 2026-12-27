@@ -4,7 +4,7 @@ use crate::{
     commands::{
         context::CommandContext,
         input_validation::validate_search_term,
-        response::CommandResponse,
+        response::{CommandResponse, defer_search, edit_search},
         traits::{AniListSource, MediaDataSource},
     },
     models::{
@@ -22,7 +22,7 @@ use crate::{
 
 use serde_json::json;
 use serenity::{
-    all::{CommandInteraction, CreateCommandOption, EditInteractionResponse},
+    all::{CommandInteraction, CreateCommandOption},
     builder::CreateCommand,
     http::Http,
     model::application::CommandOptionType,
@@ -101,8 +101,13 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         && anime.is_adult()
         && !is_nsfw_channel(ctx, interaction.channel_id, interaction.guild_id).await
     {
-        let builder = EditInteractionResponse::new().content(NSFW_NOT_ALLOWED);
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        edit_search(
+            &ctx.http,
+            interaction,
+            "anime",
+            CommandResponse::Content(NSFW_NOT_ALLOWED.into()),
+        )
+        .await;
         return;
     }
 
@@ -136,21 +141,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         title_preference,
     );
 
-    // Map the CommandResponse to the appropriate Discord API call.
-    let _result = match response {
-        CommandResponse::Content(text) => {
-            let builder = EditInteractionResponse::new().content(text);
-            interaction.edit_response(&ctx.http, builder).await
-        }
-        CommandResponse::Embed(embed) => {
-            let builder = EditInteractionResponse::new().embed(*embed);
-            interaction.edit_response(&ctx.http, builder).await
-        }
-        CommandResponse::Message(text) => {
-            let builder = EditInteractionResponse::new().content(text);
-            interaction.edit_response(&ctx.http, builder).await
-        }
-    };
+    edit_search(&ctx.http, interaction, "anime", response).await;
 }
 
 /// Defer the interaction and validate the required search option.
@@ -165,22 +156,25 @@ pub async fn defer_and_validate_search(
     http: &Http,
     interaction: &CommandInteraction,
 ) -> Option<String> {
-    let _ = interaction.defer(http).await;
+    if !defer_search(http, interaction, "anime").await {
+        return None;
+    }
 
     let Some(serenity::all::CommandDataOptionValue::String(search_term)) =
         interaction.data.options.first().map(|opt| &opt.value)
     else {
-        let builder = EditInteractionResponse::new()
-            .content("Tell me which anime to look up with `search:<name or AniList ID>`.");
-        let _ = interaction.edit_response(http, builder).await;
+        let response = CommandResponse::Content(
+            "Tell me which anime to look up with `search:<name or AniList ID>`.".into(),
+        );
+        edit_search(http, interaction, "anime", response).await;
         return None;
     };
 
     if let Err(err) = validate_search_term(search_term) {
-        let builder = EditInteractionResponse::new().content(format!(
+        let response = CommandResponse::Content(format!(
             "I couldn't use that search: {err}. Try an anime title or AniList ID."
         ));
-        let _ = interaction.edit_response(http, builder).await;
+        edit_search(http, interaction, "anime", response).await;
         return None;
     }
 

@@ -12,7 +12,10 @@ use serenity::{
     async_trait,
     client::{Client, Context, EventHandler},
     gateway::ActivityData,
-    model::{application::Command, application::Interaction, gateway::Ready},
+    model::{
+        application::{Command, Interaction},
+        gateway::Ready,
+    },
     prelude::*,
 };
 
@@ -48,6 +51,8 @@ enum Commands {
         /// The Discord user ID to hash
         user_id: u64,
     },
+    /// Check the three fixed AniList release journeys without starting the bot
+    ReleaseSmoke,
 }
 
 struct Handler {
@@ -108,16 +113,39 @@ impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         let commands = commands::command_definitions();
 
-        let guild_commands = Command::set_global_commands(&ctx.http, commands).await;
+        let registration = Command::set_global_commands(&ctx.http, commands.clone()).await;
+        let status = match registration {
+            Ok(registered) if registration_matches(&commands, &registered) => "passed",
+            Ok(_) => "mismatched",
+            Err(_) => "failed",
+        };
 
         ctx.set_activity(Some(ActivityData::listening("/help")));
 
-        info!(
-            "I created the following global slash command: {:#?}",
-            guild_commands
-        );
+        info!(target: "annie_mei_readiness", "Global command registration: {status}");
         info!(target: "annie_mei_readiness", "{} is connected!", ready.user.name);
     }
+}
+
+#[instrument(skip_all)]
+fn registration_matches(
+    expected: &[serenity::builder::CreateCommand],
+    registered: &[Command],
+) -> bool {
+    registered.len() == expected.len()
+        && expected.iter().all(|command| {
+            let Ok(definition) = serde_json::to_value(command) else {
+                return false;
+            };
+            registered.iter().any(|actual| {
+                definition["name"] == actual.name
+                    && definition["description"] == actual.description
+                    && actual.kind == serenity::all::CommandType::ChatInput
+                    && definition["nsfw"] == actual.nsfw
+                    && serde_json::to_value(&actual.options)
+                        .is_ok_and(|options| options == definition["options"])
+            })
+        })
 }
 
 impl Handler {
@@ -163,11 +191,19 @@ impl Handler {
 async fn main() {
     let cli = Cli::parse();
 
-    // Handle CLI subcommands
-    if let Some(Commands::Hash { user_id }) = cli.command {
-        let hashed = hash_user_id(user_id);
-        println!("{}", hashed);
-        return;
+    match cli.command {
+        Some(Commands::Hash { user_id }) => {
+            println!("{}", hash_user_id(user_id));
+            return;
+        }
+        Some(Commands::ReleaseSmoke) => {
+            // No bot credentials, database, Gateway, or application telemetry.
+            if let Ok(client) = AniListClient::production() {
+                println!("{}", commands::release_smoke::run(&client).await);
+            }
+            return;
+        }
+        None => {}
     }
 
     // Default: run the bot
@@ -227,6 +263,11 @@ async fn main() {
             "annie_mei_readiness=info"
                 .parse()
                 .expect("valid readiness filter"),
+        )
+        .add_directive(
+            "annie_mei_delivery=info"
+                .parse()
+                .expect("valid delivery filter"),
         );
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
@@ -316,4 +357,32 @@ async fn main() {
 
     info!("Shutting down");
     client.shard_manager.shutdown_all().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn registration_requires_the_catalog_options() {
+        let expected = [commands::character::command::register()];
+        let mut registered: Command = serde_json::from_value(json!({
+            "id": "1", "application_id": "2", "version": "3", "type": 1,
+            "name": "character", "description": "Look up AniList character details",
+            "options": [
+                {"type": 3, "name": "search", "description": "AniList character ID or search term", "required": true},
+                {"type": 3, "name": "spoilers", "description": "Whether to include spoiler aliases and spoiler description content", "required": true,
+                 "choices": [{"name": "Allow", "value": "allow"}, {"name": "Disallow", "value": "disallow"}]}
+            ]
+        })).expect("valid Discord registration response");
+
+        assert!(registration_matches(
+            &expected,
+            std::slice::from_ref(&registered)
+        ));
+        registered.options[1].required = false;
+        assert!(!registration_matches(&expected, &[registered]));
+    }
 }

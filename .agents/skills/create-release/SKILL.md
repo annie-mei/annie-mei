@@ -215,6 +215,15 @@ Sentry observation against the recorded baseline using
 `.agents/skills/create-release/scripts/launch_monitor.py` before reporting
 healthy delivery.
 
+### Automated smoke for covered backend releases
+
+Use `"smoke_mode": "automated_backend"` in `init` only for a routine backend change with a nonempty `affected_commands` list drawn entirely from `anime`, `manga`, and `character`. Keep the default `client` mode for changes to rendered output, permissions or interaction, uncovered behavior, or unresolved risk. Repairs and rollbacks still require client evidence. The first rollout uses automated smoke only if the supervising thread confirms the change is eligible; verify it during the next authorized release, without an extra deployment or production fault injection.
+
+1. Before dispatch, verify the exact candidate in `qa.yml`. In the Sentry baseline, set `traffic_kind: organic_discord_commands`: count actual `Received command interaction` logs in `environment:oci` over the baseline interval. Use the same receipt metric for the 30-minute comparison. Do not count all logs, spans, or probe activity as user traffic.
+2. Ingest the pinned deploy run with its actual `started_at` and `completed_at`. Read the authenticated run’s deploy job log and extract exactly one `ANNIE_RELEASE_PROBE` JSON record after successful startup. Copy the record unchanged to `record-verification.release_probe`. For `running_revision`, take `observed_tag`, `observed_version`, `observed_commit`, `invocation_id`, and `startup_ready` from the pinned artifact and invocation-scoped startup and collector evidence. Add `qa: {"workflow":"qa.yml","run_id":123,"commit":"<candidate SHA>","conclusion":"success"}` from the exact commit’s verified run. Do not construct a record from local smoke results, a retry against a different invocation, or an overall green workflow. An AniList transport failure leaves the backend gate unverified; investigate before attributing a regression.
+3. In `observe`, use the existing 30-minute Sentry comparison with `traffic_kind: organic_discord_commands` and `traffic_events` from the release-specific receipt query. Separately query `organic_discord_delivery` logs in `environment:oci` for the pinned release and `invocation_id`, grouped by `command`, `stage`, and `outcome`. Use cumulative bounds from the deploy run’s start up to the elapsed time, capped at the observation deadline (inclusive start, exclusive end). Record `organic_delivery: {"source":"amp_sentry_mcp","release":"<Sentry release>","invocation_id":"<systemd ID>","window_start":"<run start>","window_end":"<query end>","counts":{"anime":{"ack":{"accepted":1},"reply":{"expected":1}}}}`. Use `{}` for counts only when the query succeeded with no rows. Keep `fallback` distinct from `expected`. Rejected edits, timeouts, and transport errors still require investigation; a green backend probe cannot waive them. Acknowledgements without final reply evidence keep closeout unverified.
+4. At or after the 30-minute deadline, the authorized rollout owner uses the existing read-only `bot-telemetry.yml` workflow on `main`. Verify `active=yes`, `same_process=yes`, and the same invocation and binary digest as the deploy record. Include `running_service: {"source":"bot-telemetry.yml","captured_at":"<readback time>","active":true,"invocation_id":"<systemd ID>","binary_sha256":"<digest>"}` in the closing observation. Missing telemetry or zero organic traffic cannot pass the health gate. Report backend smoke, actual Discord acknowledgement and final reply outcomes, and overall health separately. Commands with no actual use remain unverified for live delivery even when the launch is healthy.
+
 ### Post-startup Launch Monitoring and Bounded Recovery
 
 **Automation ownership:**
@@ -233,8 +242,8 @@ healthy delivery.
 - **The supervising Amp thread owns** live external reads and authorized actions:
   reading Sentry through Amp's connected Sentry integration (never assuming
   `SENTRY_AUTH_TOKEN` upload credentials can read), inspecting GitHub runs/logs
-  and release asset digests, executing/collecting affected Discord command smoke
-  evidence, alerting the owner immediately on serious regressions/escalations
+  and release asset digests, collecting deployed or client smoke evidence,
+  alerting the owner immediately on serious regressions/escalations
   (direct message/mention in the active Amp thread plus `notify_user` push
   notification when available), implementing gated repair PRs/tags/dispatches,
   dispatching pinned rollbacks, and creating/reusing one unassigned backlog

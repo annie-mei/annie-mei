@@ -1,8 +1,8 @@
 # Testing Discord command plumbing
 
-Annie Mei uses two complementary test layers: deterministic protocol tests
-that run without Discord credentials, and an opt-in live smoke test in a
-dedicated Discord guild.
+Annie Mei uses deterministic protocol tests, a read-only release probe for
+three AniList searches, and client checks in a dedicated Discord guild when a
+change needs them.
 
 ## Automated protocol tests
 
@@ -18,7 +18,8 @@ Serenity's real HTTP client at a local mock server. It currently verifies:
 
 - `/ping` sends the expected immediate interaction callback route and JSON;
 - invalid `/anime` input sends a deferred callback followed by an edit to the
-  original interaction response; and
+  original interaction response;
+- a rejected `/anime` acknowledgement sends no final edit; and
 - command definitions have unique names that match the runtime router.
 
 Fixtures under `tests/fixtures/interactions/` contain only synthetic IDs and
@@ -37,10 +38,32 @@ to run this test. It uses loopback servers and synthetic certificates and
 does not need Discord credentials. To run it alone, use
 `cargo test --locked --test tls_verification`.
 
+## Read-only release smoke probe
+
+For a local check against live AniList, run `cargo build --locked --bin annie-mei`
+and `env -i ./target/debug/annie-mei release-smoke`. It runs the search and embed
+code for Cowboy Bebop (`/anime`), One Piece (`/manga`), and Spike Spiegel
+(`/character`, spoilers off), checking result kind, entity, and link. A marked
+character fixture also checks that the renderer hides spoilers while keeping
+public text. The probe starts no Gateway session, sends no Discord interactions,
+and neither reads nor writes the shared cache or database.
+
+The JSON contains only one verdict per command: `passed`, `mismatched`, or
+`unverified` (no usable upstream result). Local results do not count as release
+evidence. The deploy workflow runs the probe from the verified executable and
+records its version, commit, and systemd invocation. The
+[release procedure](../.agents/skills/create-release/SKILL.md#automated-smoke-for-covered-backend-releases)
+explains when it can replace a client check and how to check real Discord
+acknowledgements and replies separately.
+
+Run the offline probe with `cargo test --lib release_smoke`, validation of the
+launch gate with `python3 .agents/skills/create-release/scripts/test_launch_monitor.py`,
+and the disposable application journeys with `scripts/qa.sh`.
+
 ## Live Discord smoke test
 
-Use this only when a change needs confirmation across Discord's real Gateway,
-command registration, permissions, and client rendering.
+Use this for meaningful changes to rendering, permissions, or interaction, for
+uncovered commands, and when deployed evidence leaves risk unresolved.
 
 ### Prerequisites
 

@@ -49,11 +49,11 @@ pub async fn fetcher<
     match media_type {
         Type::Anime => {
             let anime_response: AnimeConfig = Response::new(argument);
-            fetch::<T>(client, &anime_response, media_type).await
+            fetch::<T>(client, &anime_response, media_type, true).await
         }
         Type::Manga => {
             let manga_response: MangaConfig = Response::new(argument);
-            fetch::<T>(client, &manga_response, media_type).await
+            fetch::<T>(client, &manga_response, media_type, true).await
         }
     }
 }
@@ -67,5 +67,5 @@ pub async fn character_fetcher(
     info!("Character fetcher found arg: {:#?}", arg);
     let argument = return_argument(arg)?;
     let character_response: CharacterConfig = Response::new(argument);
-    fetch_character(client, &character_response, allow_spoilers).await
+    fetch_character(client, &character_response, allow_spoilers, true).await
 }

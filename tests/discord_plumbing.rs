@@ -100,3 +100,40 @@ async fn invalid_anime_fixture_defers_then_edits_original_response() {
     defer.assert_async().await;
     edit.assert_async().await;
 }
+
+#[tokio::test]
+async fn rejected_acknowledgement_cannot_send_a_final_reply() {
+    let command = serde_json::from_str::<Interaction>(include_str!(
+        "fixtures/interactions/anime-invalid.json"
+    ))
+    .expect("valid fixture")
+    .into_command()
+    .expect("command interaction");
+    let server = MockServer::start_async().await;
+    let defer = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/api/v10/interactions/200000000000000001/synthetic-anime-token/callback");
+            then.status(404)
+                .json_body(json!({"message": "Unknown interaction", "code": 10062}));
+        })
+        .await;
+    let edit = server
+        .mock_async(|when, then| {
+            when.method(PATCH);
+            then.status(500);
+        })
+        .await;
+    let http = HttpBuilder::new("synthetic-bot-token")
+        .application_id(ApplicationId::new(200000000000000002))
+        .proxy(server.base_url())
+        .ratelimiter_disabled(true)
+        .build();
+
+    assert_eq!(
+        anime::command::defer_and_validate_search(&http, &command).await,
+        None
+    );
+    defer.assert_async().await;
+    edit.assert_calls_async(0).await;
+}

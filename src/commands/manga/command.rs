@@ -4,7 +4,7 @@ use crate::{
     commands::{
         context::CommandContext,
         input_validation::validate_search_term,
-        response::CommandResponse,
+        response::{CommandResponse, defer_search, edit_search},
         traits::{AniListSource, MediaDataSource},
     },
     models::{
@@ -22,7 +22,7 @@ use crate::{
 
 use serde_json::json;
 use serenity::{
-    all::{CommandInteraction, CreateCommandOption, EditInteractionResponse},
+    all::{CommandInteraction, CreateCommandOption},
     builder::CreateCommand,
     model::application::CommandOptionType,
 };
@@ -75,7 +75,9 @@ pub fn handle_manga(
 
 #[instrument(name = "command.manga.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    let _ = interaction.defer(&ctx.http).await;
+    if !defer_search(&ctx.http, interaction, "manga").await {
+        return;
+    }
 
     let user = &interaction.user;
 
@@ -83,18 +85,19 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
     let Some(serenity::all::CommandDataOptionValue::String(search_term)) =
         interaction.data.options.first().map(|opt| &opt.value)
     else {
-        let builder = EditInteractionResponse::new()
-            .content("Tell me which manga to look up with `search:<name or AniList ID>`.");
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let response = CommandResponse::Content(
+            "Tell me which manga to look up with `search:<name or AniList ID>`.".into(),
+        );
+        edit_search(&ctx.http, interaction, "manga", response).await;
         return;
     };
     let search_term = search_term.clone();
 
     if let Err(err) = validate_search_term(&search_term) {
-        let builder = EditInteractionResponse::new().content(format!(
+        let response = CommandResponse::Content(format!(
             "I couldn't use that search: {err}. Try a manga title or AniList ID."
         ));
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        edit_search(&ctx.http, interaction, "manga", response).await;
         return;
     }
 
@@ -117,8 +120,13 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         && manga.is_adult()
         && !is_nsfw_channel(ctx, interaction.channel_id, interaction.guild_id).await
     {
-        let builder = EditInteractionResponse::new().content(NSFW_NOT_ALLOWED);
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        edit_search(
+            &ctx.http,
+            interaction,
+            "manga",
+            CommandResponse::Content(NSFW_NOT_ALLOWED.into()),
+        )
+        .await;
         return;
     }
 
@@ -152,21 +160,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         title_preference,
     );
 
-    // Map the CommandResponse to the appropriate Discord API call.
-    let _result = match response {
-        CommandResponse::Content(text) => {
-            let builder = EditInteractionResponse::new().content(text);
-            interaction.edit_response(&ctx.http, builder).await
-        }
-        CommandResponse::Embed(embed) => {
-            let builder = EditInteractionResponse::new().embed(*embed);
-            interaction.edit_response(&ctx.http, builder).await
-        }
-        CommandResponse::Message(text) => {
-            let builder = EditInteractionResponse::new().content(text);
-            interaction.edit_response(&ctx.http, builder).await
-        }
-    };
+    edit_search(&ctx.http, interaction, "manga", response).await;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
