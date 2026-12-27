@@ -543,13 +543,11 @@ status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="refs/heads/v3.11.1" 
 test "$status" -eq 0
 assert_contains "$meta_dir/out" "is_release=false"
 
-git -C "$meta_dir" -c tag.gpgSign=false tag -a v3.11.1 -m 'release v3.11.1' "$kg_sha"
-for ref in v3.11.1 refs/tags/v3.11.1; do
-  status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="$ref" INPUT_OPERATION="deploy")
-  test "$status" -eq 0
-  assert_contains "$meta_dir/out" "is_release=true"
-  assert_contains "$meta_dir/out" "tag_name=v3.11.1"
-done
+git -C "$meta_dir" -c tag.gpgSign=false tag v3.11.1 "$kg_sha"
+status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERATION="deploy")
+test "$status" -eq 0
+assert_contains "$meta_dir/out" "is_release=true"
+assert_contains "$meta_dir/out" "tag_name=v3.11.1"
 
 git -C "$meta_dir" -c tag.gpgSign=false tag v3.11.2 "$kg_sha"
 status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.2" INPUT_OPERATION="deploy")
@@ -576,6 +574,15 @@ status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="v3.11.1" INPUT_OPERA
   INPUT_ROLLBACK_COMMIT="$kg_sha" INPUT_ROLLBACK_BINARY_SHA256="not-a-sha" INPUT_ROLLBACK_IMAGE_SHA256="$img_hash")
 test "$status" -ne 0
 assert_contains "$meta_dir/stdout.log" "64-character lowercase SHA256 digests"
+
+# Replace the lightweight fixture tag with an annotated tag at the same commit.
+git -C "$meta_dir" -c tag.gpgSign=false tag --force --annotate v3.11.1 -m 'release v3.11.1' "$kg_sha" >/dev/null
+for ref in v3.11.1 refs/tags/v3.11.1; do
+  status=$(run_meta EVENT_NAME="workflow_dispatch" INPUT_REF="$ref" INPUT_OPERATION="deploy")
+  test "$status" -eq 0
+  assert_contains "$meta_dir/out" "is_release=true"
+  assert_contains "$meta_dir/out" "tag_name=v3.11.1"
+done
 
 # Keep Cargo.toml identical so only tag-to-checkout verification can reject this.
 git -C "$meta_dir" commit --quiet --allow-empty -m 'different checkout, same version'
