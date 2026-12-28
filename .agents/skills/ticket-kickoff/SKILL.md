@@ -21,7 +21,7 @@ Collect:
 - the user's requested outcome;
 - applicable standing factory authorization and specific owner instructions, including grants carried forward from earlier turns.
 
-Read **Factory authorization** in `AGENTS.md` before requesting permissions. Record the verified owner assignment or CoS commission and each applicable capability once. For a commission, record the Pacific week, slot, sender, parent and bound worker IDs. Recheck the live policy, ledger, schedule, owner instructions and Linear state before each mutation. Stay read-only on missing or conflicting evidence.
+Read **Factory authorization** in `AGENTS.md` before requesting permissions. Record the verified owner assignment or CoS commission and each applicable capability once. For a commission, record the immutable commission ID, sender, parent and bound worker IDs. Use the original Pacific week and slot as the ID for legacy reservations. Recheck the live policy, ledger, schedule, owner instructions and Linear state before each mutation. Stay read-only on missing or conflicting evidence.
 
 If there is no existing issue, ask for one or permission to create it unless `AGENTS.md` authorizes this actor to create a reserved CoS selection or incident prevention follow-up. Creation alone never assigns work.
 
