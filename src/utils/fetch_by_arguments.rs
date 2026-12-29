@@ -185,70 +185,80 @@ pub async fn fetch_by_id(
     Ok(result)
 }
 
-#[instrument(name = "anilist.fetch_by_name", skip(client, query, name), fields(name_len = name.len()))]
+#[instrument(skip(client, query, name), fields(name_len = name.len()))]
 pub async fn fetch_by_name(
     client: &AniListClient,
     query: String,
     name: String,
 ) -> Result<String, AniListRequestError> {
+    fetch_by_name_with_degradation(client, query, name)
+        .await
+        .map(|(body, _)| body)
+}
+
+/// The second value marks a native fallback served after a failed romaji lookup.
+/// Callers may use its results, but must not cache them as the preferred match.
+#[instrument(name = "anilist.fetch_by_name", skip(client, query, name), fields(name_len = name.len()))]
+pub(crate) async fn fetch_by_name_with_degradation(
+    client: &AniListClient,
+    query: String,
+    name: String,
+) -> Result<(String, bool), AniListRequestError> {
     if !name.as_str().is_japanese() {
         let (result, _) = fetch_name_search(client, &query, &name).await?;
         info!("Fetched By Name: {:#?}", name);
-        return Ok(result);
+        return Ok((result, false));
     }
 
     // Try the original Japanese input, but only keep it as a fallback. Short kana
     // abbreviations can return weak partial native-title matches, while AniList
     // often has a stronger romaji synonym/search match (e.g. このすば → konosuba).
-    let (kana_result, kana_has_results) = fetch_name_search(client, &query, &name).await?;
-    let kana_fallback = match kana_has_results {
-        Some(true) => Some(kana_result),
-        None => return Ok(kana_result),
-        Some(false) => None,
+    let (mut fallback, kana_has_results) = fetch_name_search(client, &query, &name).await?;
+    let Some(has_native_candidates) = kana_has_results else {
+        return Ok((fallback, false));
     };
 
-    // Prefer particle-split romaji when it returns candidates
-    // (e.g. きめつのやいば → kimetsu no yaiba).
+    // Keep the existing preference order: spaced romaji, compact romaji, then native.
     let spaced = kana_to_particle_spaced_romaji(&name);
     let compact = name.to_romaji();
-    if spaced != compact {
-        let (spaced_result, spaced_has_results) =
-            fetch_name_search(client, &query, &spaced).await?;
-        match spaced_has_results {
-            Some(true) => {
-                info!(strategy = "spaced_romaji", "Fetched By Name: {:#?}", spaced);
-                return Ok(spaced_result);
+    let lookups = [
+        ("spaced_romaji", spaced.as_str()),
+        ("compact_romaji", compact.as_str()),
+    ];
+    for (strategy, term) in lookups.into_iter().skip(usize::from(spaced == compact)) {
+        match fetch_name_search(client, &query, term).await {
+            Ok((body, Some(true))) => {
+                info!(strategy, "Fetched By Name: {term:#?}");
+                return Ok((body, false));
             }
-            None => return Ok(spaced_result),
-            Some(false) => {}
-        }
-    }
-
-    // Prefer compact romaji (original behaviour) over raw Japanese fallback when
-    // it has candidates, because those candidates align better with downstream
-    // romaji/English fuzzy matching.
-    let (compact_result, compact_has_results) = fetch_name_search(client, &query, &compact).await?;
-    match compact_has_results {
-        Some(true) => {
-            info!(
-                strategy = "compact_romaji",
-                "Fetched By Name: {:#?}", compact
-            );
-            Ok(compact_result)
-        }
-        None => Ok(compact_result),
-        Some(false) => {
-            if let Some(kana_result) = kana_fallback {
-                info!(
-                    strategy = "japanese_fallback",
-                    "Fetched By Name: {:#?}", name
+            Ok((body, Some(false))) => {
+                if !has_native_candidates {
+                    fallback = body;
+                }
+            }
+            failure if has_native_candidates => {
+                let (reason, http_status) = match failure {
+                    Err(AniListRequestError::NonSuccessStatus { status, .. }) => {
+                        ("http_status", Some(status))
+                    }
+                    Err(_) => ("transport", None),
+                    Ok(_) => ("invalid_graphql_response", None),
+                };
+                warn!(
+                    strategy,
+                    reason,
+                    ?http_status,
+                    "Romaji lookup failed; serving uncached native AniList results"
                 );
-                Ok(kana_result)
-            } else {
-                Ok(compact_result)
+                return Ok((fallback, true));
             }
+            failure => return failure.map(|(body, _)| (body, false)),
         }
     }
+    if has_native_candidates {
+        info!(strategy = "japanese_fallback", "Fetched By Name: {name:#?}");
+    }
+    Ok((fallback, false))
 }
 
 #[instrument(name = "anilist.fetch_by_raw_name", skip(client, query), fields(name_len = name.len()))]
@@ -266,6 +276,135 @@ pub async fn fetch_by_raw_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use httpmock::{Method::POST, MockServer};
+    use std::time::Duration;
+
+    const NATIVE: &str = "きめつのやいば";
+    const SPACED: &str = "kimetsu no yaiba";
+    const COMPACT: &str = "kimetsunoyaiba";
+    const NATIVE_RESULT: &str = r#"{"data":{"Page":{"media":[{"id":1,"type":"ANIME"}]}}}"#;
+    const ROMAJI_RESULT: &str = r#"{"data":{"Page":{"media":[{"id":2,"type":"ANIME"}]}}}"#;
+    const EMPTY: &str = r#"{"data":{"Page":{"media":[null]}}}"#;
+    const GRAPHQL_ERROR: &str = r#"{"data":null,"errors":[{"message":"unavailable"}]}"#;
+
+    #[instrument(skip(steps))]
+    async fn mock_search(
+        name: &str,
+        steps: &[(&str, u16, &str, Duration)],
+    ) -> Result<(String, bool), AniListRequestError> {
+        let server = MockServer::start_async().await;
+        let client = AniListClient::new(
+            server.base_url().parse().expect("mock URL"),
+            Duration::from_secs(1),
+        )
+        .expect("mock client");
+        let mut mocks = Vec::new();
+        for &(search, status, body, delay) in steps {
+            mocks.push(
+                server
+                    .mock_async(|when, then| {
+                        when.method(POST)
+                            .json_body(json!({"query":"query", "variables":{"search":search}}));
+                        then.status(status).body(body).delay(delay);
+                    })
+                    .await,
+            );
+        }
+        let result = fetch_by_name_with_degradation(&client, "query".into(), name.into()).await;
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+        result
+    }
+
+    #[tokio::test]
+    #[instrument]
+    async fn native_results_survive_spaced_or_compact_romaji_failure() {
+        for romaji in [SPACED, COMPACT] {
+            for (status, body, delay) in [
+                (503, "unavailable", Duration::ZERO),
+                (200, GRAPHQL_ERROR, Duration::ZERO),
+                (200, ROMAJI_RESULT, Duration::from_secs(3)),
+            ] {
+                let mut steps = vec![(NATIVE, 200, NATIVE_RESULT, Duration::ZERO)];
+                if romaji == COMPACT {
+                    steps.push((SPACED, 200, EMPTY, Duration::ZERO));
+                }
+                steps.push((romaji, status, body, delay));
+                let result = mock_search(NATIVE, &steps).await;
+                assert_eq!(
+                    result
+                        .as_ref()
+                        .map(|(body, degraded)| (body.as_str(), *degraded))
+                        .map_err(ToString::to_string),
+                    Ok((NATIVE_RESULT, true)),
+                    "{romaji}: status={status}, delay={delay:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[instrument]
+    async fn clean_name_search_order_and_errors_without_native_candidates_are_unchanged() {
+        for (name, steps, expected) in [
+            (
+                "Demon Slayer",
+                vec![("Demon Slayer", 200, ROMAJI_RESULT, Duration::ZERO)],
+                ROMAJI_RESULT,
+            ),
+            (
+                NATIVE,
+                vec![
+                    (NATIVE, 200, NATIVE_RESULT, Duration::ZERO),
+                    (SPACED, 200, ROMAJI_RESULT, Duration::ZERO),
+                ],
+                ROMAJI_RESULT,
+            ),
+            (
+                NATIVE,
+                vec![
+                    (NATIVE, 200, NATIVE_RESULT, Duration::ZERO),
+                    (SPACED, 200, EMPTY, Duration::ZERO),
+                    (COMPACT, 200, ROMAJI_RESULT, Duration::ZERO),
+                ],
+                ROMAJI_RESULT,
+            ),
+            (
+                NATIVE,
+                vec![
+                    (NATIVE, 200, NATIVE_RESULT, Duration::ZERO),
+                    (SPACED, 200, EMPTY, Duration::ZERO),
+                    (COMPACT, 200, EMPTY, Duration::ZERO),
+                ],
+                NATIVE_RESULT,
+            ),
+            (
+                NATIVE,
+                vec![
+                    (NATIVE, 200, EMPTY, Duration::ZERO),
+                    (SPACED, 200, GRAPHQL_ERROR, Duration::ZERO),
+                ],
+                GRAPHQL_ERROR,
+            ),
+        ] {
+            let (body, degraded) = mock_search(name, &steps).await.expect("HTTP success");
+            assert_eq!((body.as_str(), degraded), (expected, false));
+        }
+        let result = mock_search(
+            NATIVE,
+            &[
+                (NATIVE, 200, EMPTY, Duration::ZERO),
+                (SPACED, 200, EMPTY, Duration::ZERO),
+                (COMPACT, 503, "unavailable", Duration::ZERO),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(AniListRequestError::NonSuccessStatus { status: 503, .. })
+        ));
+    }
 
     #[test]
     fn spaced_romaji_splits_at_no_particle() {

@@ -17,7 +17,9 @@ use crate::{
     },
     utils::{
         channel::is_nsfw_channel,
-        fetch_by_arguments::{fetch_by_id, fetch_by_name, is_cacheable_media_search_response},
+        fetch_by_arguments::{
+            fetch_by_id, fetch_by_name_with_degradation, is_cacheable_media_search_response,
+        },
         formatter::{code, linker, remove_underscores_and_titlecase, titlecase},
         privacy::configure_sentry_scope,
         redis::{check_cache, try_to_cache_response},
@@ -333,15 +335,16 @@ where
     W: FnOnce(String, String) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let response = match fetch_by_name(client, query, search_term).await {
-        Ok(data) => data,
-        Err(err) => {
-            error!(error = %err, "Failed to fetch AniList recommendations by search");
-            return None;
-        }
-    };
+    let (response, degraded) =
+        match fetch_by_name_with_degradation(client, query, search_term).await {
+            Ok(data) => data,
+            Err(err) => {
+                error!(error = %err, "Failed to fetch AniList recommendations by search");
+                return None;
+            }
+        };
 
-    if is_cacheable_media_search_response(&response, media_type) {
+    if !degraded && is_cacheable_media_search_response(&response, media_type) {
         write_cache(cache_key, response.clone()).await;
     } else {
         info!(
