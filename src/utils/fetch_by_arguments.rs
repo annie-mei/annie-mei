@@ -236,9 +236,18 @@ pub(crate) async fn fetch_by_name_with_degradation(
                     fallback = body;
                 }
             }
-            _ if has_native_candidates => {
+            failure if has_native_candidates => {
+                let (reason, http_status) = match failure {
+                    Err(AniListRequestError::NonSuccessStatus { status, .. }) => {
+                        ("http_status", Some(status))
+                    }
+                    Err(_) => ("transport", None),
+                    Ok(_) => ("invalid_graphql_response", None),
+                };
                 warn!(
                     strategy,
+                    reason,
+                    ?http_status,
                     "Romaji lookup failed; serving uncached native AniList results"
                 );
                 return Ok((fallback, true));
@@ -282,7 +291,7 @@ mod tests {
     async fn mock_search(
         name: &str,
         steps: &[(&str, u16, &str, Duration)],
-    ) -> Result<String, AniListRequestError> {
+    ) -> Result<(String, bool), AniListRequestError> {
         let server = MockServer::start_async().await;
         let client = AniListClient::new(
             server.base_url().parse().expect("mock URL"),
@@ -301,7 +310,7 @@ mod tests {
                     .await,
             );
         }
-        let result = fetch_by_name(&client, "query".into(), name.into()).await;
+        let result = fetch_by_name_with_degradation(&client, "query".into(), name.into()).await;
         for mock in mocks {
             mock.assert_async().await;
         }
@@ -324,8 +333,11 @@ mod tests {
                 steps.push((romaji, status, body, delay));
                 let result = mock_search(NATIVE, &steps).await;
                 assert_eq!(
-                    result.as_deref().map_err(ToString::to_string),
-                    Ok(NATIVE_RESULT),
+                    result
+                        .as_ref()
+                        .map(|(body, degraded)| (body.as_str(), *degraded))
+                        .map_err(ToString::to_string),
+                    Ok((NATIVE_RESULT, true)),
                     "{romaji}: status={status}, delay={delay:?}"
                 );
             }
@@ -376,10 +388,8 @@ mod tests {
                 GRAPHQL_ERROR,
             ),
         ] {
-            assert_eq!(
-                mock_search(name, &steps).await.expect("HTTP success"),
-                expected
-            );
+            let (body, degraded) = mock_search(name, &steps).await.expect("HTTP success");
+            assert_eq!((body.as_str(), degraded), (expected, false));
         }
         let result = mock_search(
             NATIVE,
