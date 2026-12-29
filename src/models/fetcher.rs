@@ -13,8 +13,8 @@ use crate::{
     },
     utils::{
         fetch_by_arguments::{
-            fetch_by_id, fetch_by_name, fetch_by_raw_name, is_cacheable_character_search_response,
-            is_cacheable_media_search_response,
+            fetch_by_id, fetch_by_name_with_degradation, fetch_by_raw_name,
+            is_cacheable_character_search_response, is_cacheable_media_search_response,
         },
         redis::{check_cache, try_to_cache_response},
         requests::anilist::{AniListClient, AniListRequestError},
@@ -59,7 +59,7 @@ pub trait Response {
 #[instrument(name = "anilist.fetch_cached_search", skip(fetch, is_cacheable))]
 async fn fetch_search<T: DeserializeOwned>(
     cache_key: Option<String>,
-    fetch: impl Future<Output = Result<String, AniListRequestError>>,
+    fetch: impl Future<Output = Result<(String, bool), AniListRequestError>>,
     is_cacheable: impl Fn(&str) -> bool,
 ) -> Option<T> {
     if let Some(lookup_key) = cache_key.clone() {
@@ -78,7 +78,7 @@ async fn fetch_search<T: DeserializeOwned>(
         }
     }
 
-    let raw = match fetch.await {
+    let (raw, degraded) = match fetch.await {
         Ok(data) => data,
         Err(err) => {
             error!(error = %err, "Failed to fetch AniList search response");
@@ -93,7 +93,7 @@ async fn fetch_search<T: DeserializeOwned>(
         }
     };
     if let Some(cache_key) = cache_key {
-        if is_cacheable(&raw) {
+        if !degraded && is_cacheable(&raw) {
             write_cached_anilist_response_async(cache_key, raw).await;
         } else {
             info!("Skipping Redis cache write for empty or uncacheable AniList search response");
@@ -166,7 +166,11 @@ pub async fn fetch<
         Argument::Search(value) => {
             let fetch_response: MediaResponse<T> = fetch_search(
                 use_cache.then(|| format!("{}:{value}", media_type.as_ref())),
-                fetch_by_name(client, response_config.get_search_query(), value.clone()),
+                fetch_by_name_with_degradation(
+                    client,
+                    response_config.get_search_query(),
+                    value.clone(),
+                ),
                 |raw| is_cacheable_media_search_response(raw, media_type.clone()),
             )
             .await?;
@@ -210,7 +214,11 @@ pub async fn fetch_character(
         Argument::Search(value) => {
             let fetch_response: CharacterResponse = fetch_search(
                 use_cache.then(|| format!("character:v2:{value}")),
-                fetch_by_raw_name(client, response_config.get_search_query(), value.clone()),
+                async {
+                    fetch_by_raw_name(client, response_config.get_search_query(), value.clone())
+                        .await
+                        .map(|body| (body, false))
+                },
                 is_cacheable_character_search_response,
             )
             .await?;
