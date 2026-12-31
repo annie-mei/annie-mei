@@ -152,38 +152,54 @@ impl MalResponse {
         let start = song.find(['"', '\''])?;
         let (quote, rest) = song[start..].split_at(1);
 
-        // Metadata that can follow the closing quote of a title: none at
-        // all, an episode annotation, or an artist credit.
-        let followed_by_metadata = |metadata: &str| {
-            metadata.is_empty()
-                || metadata.starts_with("(ep")
-                || metadata
-                    .strip_prefix("by")
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        // A closed episode annotation at the very end of the credit.
+        let ends_with_annotation = |text: &str| text.starts_with("(ep") && text.ends_with(')');
+
+        // The artist of a complete credit consumes the rest of the text: a
+        // quoted artist closes on its final quote, and an unquoted artist
+        // cannot end with the title delimiter, because that apostrophe is
+        // really the title's own closing quote.
+        let complete_credit = |metadata: &str| -> bool {
+            let Some(after_by) = metadata.strip_prefix("by") else {
+                return false;
+            };
+            let Some(raw_artist) = after_by.strip_prefix(char::is_whitespace) else {
+                return false;
+            };
+            let artist = match raw_artist.rfind("(ep") {
+                Some(index) if ends_with_annotation(&raw_artist[index..]) => &raw_artist[..index],
+                _ => raw_artist,
+            }
+            .trim();
+            match artist.chars().next() {
+                // A quoted artist closes on its final quote.
+                Some(open @ ('"' | '\'')) => artist.len() >= 2 && artist.ends_with(open),
+                Some(_) => !artist.ends_with(quote),
+                None => false,
+            }
         };
 
-        // With an odd number of delimiters the last one cannot pair with a
-        // quoted artist credit, so it closes the title (an apostrophe inside
-        // a title reads as this case) — but only when real metadata follows.
-        if song[start..].matches(quote).count() % 2 == 1
-            && let Some((title, metadata)) = rest.rsplit_once(quote)
-            && followed_by_metadata(metadata.trim_start())
-        {
-            return Some((title, metadata));
+        // The title's closing quote is the rightmost one followed by a
+        // complete credit or, when no credit parses, the rightmost one
+        // followed by nothing or a trailing annotation. A quote followed by a
+        // credit wins over a bare end because the artist's own closing quote
+        // always sits to the right of the title's.
+        let mut bare_end = None;
+        let mut credit_end = None;
+        for (end, _) in rest.rmatch_indices(quote) {
+            let metadata = rest[end + quote.len()..].trim_start();
+            if complete_credit(metadata) {
+                credit_end = Some(end);
+                break;
+            }
+            if bare_end.is_none() && (metadata.is_empty() || ends_with_annotation(metadata)) {
+                bare_end = Some(end);
+            }
         }
 
-        // Otherwise a quote inside the title or artist name can mimic the
-        // closing quote, so only a quote directly followed by an artist
-        // credit wins: an empty or "(ep…" suffix also follows the artist's
-        // own closing quote in `"Song" by "Artist"`-shaped text and would
-        // let that quote swallow the title.
-        rest.rmatch_indices(quote)
-            .map(|(end, quote)| (&rest[..end], rest[end + quote.len()..].trim_start()))
-            .find(|(_, metadata)| {
-                metadata
-                    .strip_prefix("by")
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-            })
+        credit_end
+            .or(bare_end)
+            .map(|end| (&rest[..end], &rest[end + quote.len()..]))
             .or_else(|| rest.rsplit_once(quote))
     }
 
@@ -301,6 +317,50 @@ mod tests {
     }
 
     #[test]
+    fn quoted_credits_keep_title_and_artist_across_delimiter_combinations() {
+        let titles = [r#""Song""#, "'Song'", r#""It's a Song""#, "'It's a Song'"];
+        let expected_titles = ["Song", "Song", "It's a Song", "It's a Song"];
+        let artists = [
+            "Artist",
+            "L'Arc-en-Ciel",
+            "\"Artist\"",
+            "'Artist'",
+            "'Art'ist'",
+        ];
+
+        for (title, expected_title) in titles.iter().zip(expected_titles) {
+            for artist in artists {
+                for (suffix, expected_episodes) in [("", None), (" (eps 1-2)", Some("eps 1-2"))] {
+                    let text = format!("#2: {title} by {artist}{suffix}");
+                    let response: MalResponse = serde_json::from_value(serde_json::json!({
+                        "id": 5114,
+                        "title": "Fullmetal Alchemist: Brotherhood",
+                        "opening_themes": [{ "id": 1, "anime_id": 5114, "text": text }],
+                        "ending_themes": [{ "id": 2, "anime_id": 5114, "text": text }],
+                    }))
+                    .expect("MAL response should deserialize");
+
+                    for parse in [MalResponse::parse_openings, MalResponse::parse_endings] {
+                        let songs = parse(&response);
+                        assert_eq!(songs.len(), 1, "input: {text}");
+                        assert_eq!(songs[0].song_name, expected_title, "input: {text}");
+                        assert_eq!(
+                            songs[0].artist_names.as_deref(),
+                            Some(artist),
+                            "input: {text}"
+                        );
+                        assert_eq!(
+                            songs[0].episode_numbers.as_deref(),
+                            expected_episodes,
+                            "input: {text}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unclosed_kana_annotation_keeps_romaji_search_title() {
         let response: MalResponse = serde_json::from_value(serde_json::json!({
             "id": 5114,
@@ -334,6 +394,18 @@ mod tests {
                 "Gettin' by on Love",
                 Some("L'Arc-en-Ciel"),
                 None,
+            ),
+            (
+                "'Gettin' by and movin' on'",
+                "Gettin' by and movin' on",
+                None,
+                None,
+            ),
+            (
+                "'Gettin' by and movin' on' (eps 2-4)",
+                "Gettin' by and movin' on",
+                None,
+                Some("eps 2-4"),
             ),
         ];
 
