@@ -152,11 +152,14 @@ impl MalResponse {
         let start = song.find(['"', '\''])?;
         let (quote, rest) = song[start..].split_at(1);
 
-        // A closed episode annotation at the very end of the credit.
-        let ends_with_annotation = |text: &str| text.starts_with("(ep") && text.ends_with(')');
+        // A closed episode annotation at the very end of the credit,
+        // ignoring trailing whitespace.
+        let ends_with_annotation =
+            |text: &str| text.starts_with("(ep") && text.trim_end().ends_with(')');
 
-        // The artist of a complete credit consumes the rest of the text: a
-        // quoted artist closes on its final quote, and an unquoted artist
+        // The artist of a complete credit runs from "by" to the end of the
+        // text: a quoted artist closes on a later quote of its own (further
+        // performers or an annotation may follow), and an unquoted artist
         // cannot end with the title delimiter, because that apostrophe is
         // really the title's own closing quote.
         let complete_credit = |metadata: &str| -> bool {
@@ -172,8 +175,8 @@ impl MalResponse {
             }
             .trim();
             match artist.chars().next() {
-                // A quoted artist closes on its final quote.
-                Some(open @ ('"' | '\'')) => artist.len() >= 2 && artist.ends_with(open),
+                // A quoted artist closes on a later quote of its own.
+                Some(open @ ('"' | '\'')) => artist.len() >= 2 && artist[1..].contains(open),
                 Some(_) => !artist.ends_with(quote),
                 None => false,
             }
@@ -326,11 +329,17 @@ mod tests {
             "\"Artist\"",
             "'Artist'",
             "'Art'ist'",
+            "\"Artist\" & Other",
         ];
 
         for (title, expected_title) in titles.iter().zip(expected_titles) {
             for artist in artists {
-                for (suffix, expected_episodes) in [("", None), (" (eps 1-2)", Some("eps 1-2"))] {
+                for (suffix, expected_episodes) in [
+                    ("", None),
+                    (" (eps 1-2)", Some("eps 1-2")),
+                    (" ", None),
+                    (" (eps 1-2) ", Some("eps 1-2")),
+                ] {
                     let text = format!("#2: {title} by {artist}{suffix}");
                     let response: MalResponse = serde_json::from_value(serde_json::json!({
                         "id": 5114,
