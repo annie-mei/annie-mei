@@ -84,16 +84,22 @@ impl MalResponse {
                 seen_numbers.insert(num);
             }
 
-            let song_name = Self::get_song_name(&song.text);
-            let romaji_name = Self::get_romaji_song_name(&song_name);
-            let kana_name = Self::get_kana_song_name(&song_name);
-            let artist_names = Self::get_artist_names(&song.text);
-            let episode_numbers = Self::get_episode_numbers(&song.text);
+            let (song_name, metadata) = Self::split_song_title(&song.text)
+                .unwrap_or(("No information available", &song.text));
+            let (romaji_name, kana_name) = if let Some((romaji, rest)) = song_name.split_once('(')
+                && let Some((kana, _)) = rest.split_once(')')
+            {
+                (romaji, Some(kana.to_string()))
+            } else {
+                (song_name, None)
+            };
+            let artist_names = Self::get_artist_names(metadata);
+            let episode_numbers = Self::get_episode_numbers(metadata);
 
             result.push(ParsedSong {
                 display_number: song_number.unwrap_or((index + 1) as u32),
-                song_name,
-                romaji_name,
+                song_name: song_name.to_string(),
+                romaji_name: romaji_name.to_string(),
                 kana_name,
                 artist_names,
                 episode_numbers,
@@ -140,30 +146,42 @@ impl MalResponse {
         lines.join("\n")
     }
 
-    fn get_artist_names(song: &str) -> Option<String> {
-        let start_index = song.find("by");
+    #[instrument(name = "mal_response.split_song_title", skip(song))]
+    fn split_song_title(song: &str) -> Option<(&str, &str)> {
+        let start = song.find(['"', '\''])?;
+        let (quote, rest) = song[start..].split_at(1);
 
-        // skipcq: RS-W1031
-        let end_index = song.rfind('(').unwrap_or(song.len());
-        // If there is no "by" in the song, then there are no artists
-        start_index?;
-        let start_index = start_index.unwrap();
+        // Prefer the closing quote before "by" over another quote in the artist name.
+        rest.rmatch_indices(quote)
+            .map(|(end, quote)| (&rest[..end], rest[end + quote.len()..].trim_start()))
+            .find(|(_, metadata)| {
+                metadata
+                    .strip_prefix("by")
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            })
+            .or_else(|| rest.rsplit_once(quote))
+    }
 
-        // The case when the response overflows into multiple api response
-        let artist_names = if end_index < start_index {
-            song[(start_index + 3)..].to_string()
-        } else {
-            song[(start_index + 3)..end_index].to_string()
-        };
-        // +3 to skip the "by" and the space after it
-        let number_of_artists = artist_names.split('&').count();
+    #[instrument(name = "mal_response.get_artist_names", skip(metadata))]
+    fn get_artist_names(metadata: &str) -> Option<String> {
+        let artists = metadata
+            .trim_start()
+            .strip_prefix("by")?
+            .strip_prefix(char::is_whitespace)?;
+        let artist_names = artists
+            .rsplit_once("(ep")
+            .map_or(artists, |(names, _)| names)
+            .trim();
+        if artist_names.is_empty() {
+            return None;
+        }
 
-        if number_of_artists > 3 {
+        if artist_names.split('&').count() > 3 {
             let mut artist_names = artist_names.split('&').take(3).collect::<Vec<&str>>();
             artist_names.push("and more");
             Some(artist_names.join(", "))
         } else {
-            Some(artist_names)
+            Some(artist_names.to_string())
         }
     }
 
@@ -175,49 +193,10 @@ impl MalResponse {
         Some(annotation[..end_index].to_string())
     }
 
-    fn get_song_name(song: &str) -> String {
-        let start_index = song
-            .find('"')
-            .unwrap_or_else(|| song.find('\'').unwrap_or(usize::MAX));
-        let end_index = song
-            .rfind('"')
-            .unwrap_or_else(|| song.rfind('\'').unwrap_or(usize::MAX));
-
-        if start_index == usize::MAX || end_index == usize::MAX {
-            return "No information available".to_string();
-        }
-        song[(start_index + 1)..end_index].to_string()
-    }
-
-    fn get_romaji_song_name(song_name: &str) -> String {
-        let end_index = song_name.find('(').unwrap_or(usize::MAX);
-
-        if end_index == usize::MAX {
-            return song_name.to_string();
-        }
-        song_name[..end_index].to_string()
-    }
-
-    fn get_kana_song_name(song_name: &str) -> Option<String> {
-        let start_index = song_name.find('(').unwrap_or(usize::MAX);
-        let end_index = song_name.find(')').unwrap_or(usize::MAX);
-
-        if start_index == usize::MAX || end_index == usize::MAX {
-            return None;
-        }
-        Some(song_name[(start_index + 1)..end_index].to_string())
-    }
-
+    #[instrument(name = "mal_response.get_song_number", skip(song))]
     fn get_song_number(song: &str) -> Option<u32> {
-        let has_song_number = song.contains('#');
-        if !has_song_number {
-            return None;
-        }
-
-        let start_index = song.find('#')?;
-        let end_index = song.find(':')?;
-
-        song[start_index + 1..end_index].parse::<u32>().ok()
+        let (number, _) = song.trim_start().strip_prefix('#')?.split_once(':')?;
+        number.parse().ok()
     }
 
     pub fn transform_mal_link(&self) -> String {
@@ -240,6 +219,50 @@ impl MalResponse {
 #[cfg(test)]
 mod tests {
     use super::{MalResponse, ParsedSong};
+
+    #[test]
+    fn theme_lists_keep_valid_songs_when_delimiters_are_malformed() {
+        let cases = [
+            (r#""Baby君" by Artist"#, "2. Baby君 by Artist"),
+            ("\"", "2. No information available"),
+            (r#""Song" by"#, "2. Song"),
+            (r#""Title )foo(" by Artist"#, "2. Title )foo( by Artist"),
+            (r#": #8 "Song" by Artist"#, "2. Song by Artist"),
+            (
+                "'Gettin' by on Love' by L'Arc-en-Ciel",
+                "2. Gettin' by on Love by L'Arc-en-Ciel",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let themes = [
+                r#"#7: "Stand by Me (スタンド・バイ・ミー)" by Ben E. King (eps 2-4)"#,
+                input,
+                "#9: 'Again' by YUI",
+            ]
+            .map(|text| serde_json::json!({ "id": 1, "anime_id": 5114, "text": text }));
+            let response: MalResponse = serde_json::from_value(serde_json::json!({
+                "id": 5114,
+                "title": "Fullmetal Alchemist: Brotherhood",
+                "opening_themes": themes,
+                "ending_themes": themes,
+            }))
+            .expect("MAL response should deserialize");
+
+            for parse in [MalResponse::parse_openings, MalResponse::parse_endings] {
+                let songs = parse(&response);
+                assert_eq!(
+                    MalResponse::format_parsed_songs(&songs),
+                    format!(
+                        "7. Stand by Me (スタンド・バイ・ミー) by Ben E. King · eps 2-4\n{expected}\n9. Again by YUI"
+                    ),
+                    "input: {input:?}"
+                );
+                assert_eq!(songs[0].kana_name.as_deref(), Some("スタンド・バイ・ミー"));
+                assert_eq!(songs[1].kana_name, None);
+            }
+        }
+    }
 
     #[test]
     fn get_song_number_parses_numeric_prefixes() {
