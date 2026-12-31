@@ -152,19 +152,37 @@ impl MalResponse {
         let start = song.find(['"', '\''])?;
         let (quote, rest) = song[start..].split_at(1);
 
-        // Prefer the closing quote before "by" or an episode annotation over
-        // another quote in the title or artist name: an apostrophe inside a
-        // title can also be followed by "by", so a lone "by" must not win when
-        // a later quote closes the title before its metadata. A quote followed
-        // by nothing closes a title that has no artist or episode metadata.
+        // Metadata that can follow the closing quote of a title: none at
+        // all, an episode annotation, or an artist credit.
+        let followed_by_metadata = |metadata: &str| {
+            metadata.is_empty()
+                || metadata.starts_with("(ep")
+                || metadata
+                    .strip_prefix("by")
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        };
+
+        // With an odd number of delimiters the last one cannot pair with a
+        // quoted artist credit, so it closes the title (an apostrophe inside
+        // a title reads as this case) — but only when real metadata follows.
+        if song[start..].matches(quote).count() % 2 == 1
+            && let Some((title, metadata)) = rest.rsplit_once(quote)
+            && followed_by_metadata(metadata.trim_start())
+        {
+            return Some((title, metadata));
+        }
+
+        // Otherwise a quote inside the title or artist name can mimic the
+        // closing quote, so only a quote directly followed by an artist
+        // credit wins: an empty or "(ep…" suffix also follows the artist's
+        // own closing quote in `"Song" by "Artist"`-shaped text and would
+        // let that quote swallow the title.
         rest.rmatch_indices(quote)
             .map(|(end, quote)| (&rest[..end], rest[end + quote.len()..].trim_start()))
             .find(|(_, metadata)| {
-                metadata.is_empty()
-                    || metadata.starts_with("(ep")
-                    || metadata.strip_prefix("by").is_some_and(|rest| {
-                        rest.is_empty() || rest.starts_with(char::is_whitespace)
-                    })
+                metadata
+                    .strip_prefix("by")
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
             })
             .or_else(|| rest.rsplit_once(quote))
     }
@@ -244,6 +262,11 @@ mod tests {
                 "2. Gettin' by on Love · eps 2-4",
             ),
             ("'Gettin' by on Love'", "2. Gettin' by on Love"),
+            (r#""Song" by "Artist""#, "2. Song by \"Artist\""),
+            (
+                r#""Song" by "Artist" (eps 1-2)"#,
+                "2. Song by \"Artist\" · eps 1-2",
+            ),
         ];
 
         for (input, expected) in cases {
