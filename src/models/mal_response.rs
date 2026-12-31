@@ -86,10 +86,11 @@ impl MalResponse {
 
             let (song_name, metadata) = Self::split_song_title(&song.text)
                 .unwrap_or(("No information available", &song.text));
-            let (romaji_name, kana_name) = if let Some((romaji, rest)) = song_name.split_once('(')
-                && let Some((kana, _)) = rest.split_once(')')
-            {
-                (romaji, Some(kana.to_string()))
+            let (romaji_name, kana_name) = if let Some((romaji, rest)) = song_name.split_once('(') {
+                // An unclosed annotation still leaves a usable romanized search
+                // title; only a closing parenthesis completes the kana.
+                let kana_name = rest.split_once(')').map(|(kana, _)| kana.to_string());
+                (romaji, kana_name)
             } else {
                 (song_name, None)
             };
@@ -151,13 +152,19 @@ impl MalResponse {
         let start = song.find(['"', '\''])?;
         let (quote, rest) = song[start..].split_at(1);
 
-        // Prefer the closing quote before "by" over another quote in the artist name.
+        // Prefer the closing quote before "by" or an episode annotation over
+        // another quote in the title or artist name: an apostrophe inside a
+        // title can also be followed by "by", so a lone "by" must not win when
+        // a later quote closes the title before its metadata. A quote followed
+        // by nothing closes a title that has no artist or episode metadata.
         rest.rmatch_indices(quote)
             .map(|(end, quote)| (&rest[..end], rest[end + quote.len()..].trim_start()))
             .find(|(_, metadata)| {
-                metadata
-                    .strip_prefix("by")
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                metadata.is_empty()
+                    || metadata.starts_with("(ep")
+                    || metadata.strip_prefix("by").is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(char::is_whitespace)
+                    })
             })
             .or_else(|| rest.rsplit_once(quote))
     }
@@ -232,6 +239,11 @@ mod tests {
                 "'Gettin' by on Love' by L'Arc-en-Ciel",
                 "2. Gettin' by on Love by L'Arc-en-Ciel",
             ),
+            (
+                "'Gettin' by on Love' (eps 2-4)",
+                "2. Gettin' by on Love · eps 2-4",
+            ),
+            ("'Gettin' by on Love'", "2. Gettin' by on Love"),
         ];
 
         for (input, expected) in cases {
@@ -258,8 +270,74 @@ mod tests {
                     ),
                     "input: {input:?}"
                 );
+                assert_eq!(songs[0].romaji_name, "Stand by Me ");
                 assert_eq!(songs[0].kana_name.as_deref(), Some("スタンド・バイ・ミー"));
                 assert_eq!(songs[1].kana_name, None);
+            }
+        }
+    }
+
+    #[test]
+    fn unclosed_kana_annotation_keeps_romaji_search_title() {
+        let response: MalResponse = serde_json::from_value(serde_json::json!({
+            "id": 5114,
+            "title": "Fullmetal Alchemist: Brotherhood",
+            "opening_themes": [
+                { "id": 1, "anime_id": 5114, "text": r#"#1: "Again (アゲイン" by YUI"# }
+            ],
+            "ending_themes": [],
+        }))
+        .expect("MAL response should deserialize");
+
+        let songs = MalResponse::parse_openings(&response);
+        assert_eq!(songs[0].song_name, "Again (アゲイン");
+        assert_eq!(songs[0].romaji_name, "Again ");
+        assert_eq!(songs[0].kana_name, None);
+        assert_eq!(songs[0].artist_names.as_deref(), Some("YUI"));
+    }
+
+    #[test]
+    fn apostrophe_title_without_artist_keeps_full_title() {
+        let cases = [
+            ("'Gettin' by on Love'", "Gettin' by on Love", None, None),
+            (
+                "'Gettin' by on Love' (eps 2-4)",
+                "Gettin' by on Love",
+                None,
+                Some("eps 2-4"),
+            ),
+            (
+                "'Gettin' by on Love' by L'Arc-en-Ciel",
+                "Gettin' by on Love",
+                Some("L'Arc-en-Ciel"),
+                None,
+            ),
+        ];
+
+        for (text, expected_title, expected_artist, expected_episodes) in cases {
+            let response: MalResponse = serde_json::from_value(serde_json::json!({
+                "id": 5114,
+                "title": "Fullmetal Alchemist: Brotherhood",
+                "opening_themes": [{ "id": 1, "anime_id": 5114, "text": text }],
+                "ending_themes": [{ "id": 2, "anime_id": 5114, "text": text }],
+            }))
+            .expect("MAL response should deserialize");
+
+            for parse in [MalResponse::parse_openings, MalResponse::parse_endings] {
+                let songs = parse(&response);
+                assert_eq!(songs[0].song_name, expected_title, "text: {text}");
+                assert_eq!(songs[0].romaji_name, expected_title, "text: {text}");
+                assert_eq!(songs[0].kana_name, None, "text: {text}");
+                assert_eq!(
+                    songs[0].artist_names.as_deref(),
+                    expected_artist,
+                    "text: {text}"
+                );
+                assert_eq!(
+                    songs[0].episode_numbers.as_deref(),
+                    expected_episodes,
+                    "text: {text}"
+                );
             }
         }
     }
