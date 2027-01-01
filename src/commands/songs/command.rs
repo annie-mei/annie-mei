@@ -101,27 +101,10 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             };
 
             // Pure formatting — no I/O, no spawn_blocking needed
-            let mut embed = CreateEmbed::new()
-                .title(mal_response.transform_title())
-                .field(
-                    "Opening themes",
-                    MalResponse::format_parsed_songs(&openings),
-                    false,
-                )
-                .field(
-                    "Ending themes",
-                    MalResponse::format_parsed_songs(&endings),
-                    false,
-                );
-
-            if let Some(thumbnail) = mal_response.transform_thumbnail() {
-                embed = embed.thumbnail(thumbnail);
-            }
-
-            let builder = EditInteractionResponse::new().embed(embed.field(
-                "Source",
-                mal_response.transform_mal_link(),
-                false,
+            let builder = EditInteractionResponse::new().embed(songs_embed(
+                &mal_response,
+                &openings,
+                &endings,
             ));
             interaction.edit_response(&ctx.http, builder).await
         }
@@ -141,6 +124,33 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             interaction.edit_response(&ctx.http, builder).await
         }
     };
+}
+
+#[instrument(skip_all)]
+fn songs_embed(
+    mal_response: &MalResponse,
+    openings: &[ParsedSong],
+    endings: &[ParsedSong],
+) -> CreateEmbed {
+    let mut title = mal_response.transform_title();
+    if let Some((end, _)) = title.char_indices().nth(256) {
+        title.truncate(end);
+    }
+
+    let (openings, endings) = mal_response.format_song_sections(openings, endings);
+    // Two capped song fields, the title and the short MAL link stay well below
+    // Discord's 6,000-character allowance for the whole embed.
+    let embed = CreateEmbed::new()
+        .title(title)
+        .field("Opening themes", openings, false)
+        .field("Ending themes", endings, false)
+        .field("Source", mal_response.transform_mal_link(), false);
+
+    if let Some(thumbnail) = mal_response.transform_thumbnail() {
+        embed.thumbnail(thumbnail)
+    } else {
+        embed
+    }
 }
 
 #[instrument(name = "songs.enrich_spotify_section", skip(openings, endings), fields(openings_len = openings.len(), endings_len = endings.len()))]
@@ -215,6 +225,122 @@ mod tests {
             artist_names: None,
             episode_numbers: None,
             spotify_url: None,
+        }
+    }
+
+    #[test]
+    fn songs_embed_keeps_complete_links_at_and_above_the_field_limit() {
+        let url = "https://open.spotify.com/track/0123456789012345678901";
+        let linked_song = |name: &str, number| ParsedSong {
+            spotify_url: Some(url.to_string()),
+            ..song_without_artist(name, number)
+        };
+        let finale = format!("2. [**終曲**]({url})");
+        let prefix = "曲".repeat(1024 - format!("1. [****]({url})\n{finale}").chars().count());
+        let first_row = format!("1. [**{prefix}**]({url})");
+        let exact = [linked_song(&prefix, 1), linked_song("終曲", 2)];
+        let over = [linked_song(&prefix, 1), linked_song("終曲🌙", 2)];
+        // The opening row alone leaves too little room for a notice once the
+        // next row overflows. The ending section should still retain its prefix.
+        let nearly_full = format!("{prefix}{}", "歌".repeat(finale.chars().count()));
+        let over_with_no_room = [linked_song(&nearly_full, 1), linked_song("終曲", 2)];
+        let title = "夜🌙".repeat(128);
+        let mal_response = serde_json::from_value(json!({
+            "id": 5114,
+            "title": format!("{title}終"),
+            "main_picture": {"large": "https://example.com/anime.jpg"},
+        }))
+        .expect("valid MAL response");
+
+        let exact_embed = serde_json::to_value(songs_embed(&mal_response, &exact, &exact))
+            .expect("serializable theme embed");
+        for index in [0, 1] {
+            assert_eq!(
+                exact_embed["fields"][index]["value"],
+                format!("{first_row}\n{finale}")
+            );
+        }
+
+        let embed = serde_json::to_value(songs_embed(&mal_response, &over_with_no_room, &over))
+            .expect("serializable theme embed");
+        assert_eq!(embed["title"], title);
+        assert_eq!(embed["thumbnail"]["url"], "https://example.com/anime.jpg");
+        assert_eq!(
+            embed["fields"],
+            json!([
+                {"name": "Opening themes", "value": "… Some theme songs omitted.", "inline": false},
+                {"name": "Ending themes", "value": format!("{first_row}\n… Some theme songs omitted."), "inline": false},
+                {"name": "Source", "value": "[MyAnimeList](https://www.myanimelist.net/anime/5114)", "inline": false},
+            ])
+        );
+    }
+
+    #[test]
+    fn songs_embed_notices_the_entry_cap_and_combined_overflow() {
+        let themes = |name: &str, count| {
+            (1..=count)
+                .map(|number| {
+                    json!({
+                        "id": number,
+                        "anime_id": 5114,
+                        "text": format!("#{number}: \"{name} {number}\" by Artist"),
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected_short = (1..=10)
+            .map(|number| format!("{number}. Song {number} by Artist"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let expected_capped = format!("{expected_short}\n… Some theme songs omitted.");
+        let long_name = "曲".repeat(180);
+        let expected_long = (1..=5)
+            .map(|number| format!("{number}. {long_name} {number} by Artist"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let expected_combined = format!("{expected_long}\n… Some theme songs omitted.");
+
+        for (openings, endings, expected_openings, expected_endings) in [
+            (
+                themes("Song", 11),
+                themes("Song", 10),
+                &expected_capped,
+                &expected_short,
+            ),
+            (
+                themes("Song", 10),
+                themes("Song", 11),
+                &expected_short,
+                &expected_capped,
+            ),
+            (
+                themes("Song", 11),
+                themes(&long_name, 11),
+                &expected_capped,
+                &expected_combined,
+            ),
+        ] {
+            let mal: MalResponse = serde_json::from_value(json!({
+                "id": 5114,
+                "title": "Example",
+                "opening_themes": openings,
+                "ending_themes": endings,
+            }))
+            .expect("valid MAL response");
+            let embed = serde_json::to_value(songs_embed(
+                &mal,
+                &mal.parse_openings(),
+                &mal.parse_endings(),
+            ))
+            .expect("serializable theme embed");
+            assert_eq!(
+                embed["fields"][0]["value"].as_str(),
+                Some(expected_openings.as_str())
+            );
+            assert_eq!(
+                embed["fields"][1]["value"].as_str(),
+                Some(expected_endings.as_str())
+            );
         }
     }
 
