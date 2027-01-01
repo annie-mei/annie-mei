@@ -246,6 +246,7 @@ mod tests {
     }
 
     impl SpotifyBackend for FakeBackend {
+        #[instrument(skip_all)]
         fn read_cache(&mut self, keys: &[&str]) -> Vec<Option<String>> {
             keys.iter()
                 .map(|key| self.cache.get(*key).cloned())

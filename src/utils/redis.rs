@@ -195,6 +195,7 @@ mod tests {
     }
 
     impl MockRedis {
+        #[instrument(skip_all)]
         fn start() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock Redis");
             listener
@@ -254,6 +255,7 @@ mod tests {
             format!("redis://{}/", self.address)
         }
 
+        #[instrument(skip_all)]
         fn insert(&self, key: &str, value: impl AsRef<[u8]>) {
             self.values
                 .lock()
@@ -276,6 +278,7 @@ mod tests {
         }
     }
 
+    #[instrument(skip_all)]
     fn serve_connection(
         stream: TcpStream,
         commands: &Mutex<Vec<String>>,
