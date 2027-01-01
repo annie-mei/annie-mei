@@ -186,6 +186,7 @@ mod tests {
     struct MockRedis {
         address: String,
         accepted_connections: Arc<AtomicUsize>,
+        commands: Arc<Mutex<Vec<String>>>,
         values: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         ttl: Arc<Mutex<Option<u64>>>,
         delay_next_get: Arc<AtomicBool>,
@@ -204,12 +205,14 @@ mod tests {
                 .expect("read mock Redis address")
                 .to_string();
             let accepted_connections = Arc::new(AtomicUsize::new(0));
+            let commands = Arc::new(Mutex::new(Vec::new()));
             let ttl = Arc::new(Mutex::new(None));
             let delay_next_get = Arc::new(AtomicBool::new(false));
             let stopping = Arc::new(AtomicBool::new(false));
             let values = Arc::new(Mutex::new(HashMap::new()));
 
             let server_connections = Arc::clone(&accepted_connections);
+            let server_commands = Arc::clone(&commands);
             let server_ttl = Arc::clone(&ttl);
             let server_delay_next_get = Arc::clone(&delay_next_get);
             let server_stopping = Arc::clone(&stopping);
@@ -219,11 +222,12 @@ mod tests {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             server_connections.fetch_add(1, Ordering::Relaxed);
+                            let commands = Arc::clone(&server_commands);
                             let values = Arc::clone(&server_values);
                             let ttl = Arc::clone(&server_ttl);
                             let delay_next_get = Arc::clone(&server_delay_next_get);
                             thread::spawn(move || {
-                                serve_connection(stream, &values, &ttl, &delay_next_get);
+                                serve_connection(stream, &commands, &values, &ttl, &delay_next_get);
                             });
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -237,6 +241,7 @@ mod tests {
             Self {
                 address,
                 accepted_connections,
+                commands,
                 values,
                 ttl,
                 delay_next_get,
@@ -273,6 +278,7 @@ mod tests {
 
     fn serve_connection(
         stream: TcpStream,
+        commands: &Mutex<Vec<String>>,
         values: &Mutex<HashMap<String, Vec<u8>>>,
         ttl: &Mutex<Option<u64>>,
         delay_next_get: &AtomicBool,
@@ -281,7 +287,14 @@ mod tests {
         let mut reader = BufReader::new(stream);
 
         while let Some(command) = read_command(&mut reader) {
-            match command[0].to_ascii_uppercase().as_str() {
+            let name = command[0].to_ascii_uppercase();
+            if name != "CLIENT" {
+                commands
+                    .lock()
+                    .expect("lock mock commands")
+                    .push(name.clone());
+            }
+            match name.as_str() {
                 "PING" => writer.write_all(b"+PONG\r\n").expect("reply to PING"),
                 "CLIENT" => writer.write_all(b"+OK\r\n").expect("reply to CLIENT"),
                 "GET" => {
@@ -316,6 +329,7 @@ mod tests {
         }
     }
 
+    #[instrument(skip_all)]
     fn write_bulk(writer: &mut TcpStream, value: Option<&[u8]>) -> std::io::Result<()> {
         match value {
             Some(value) => {
@@ -374,6 +388,10 @@ mod tests {
                 .get_many(&["missing", "negative", "unreadable", "positive"])
                 .expect("read cache batch"),
             [None, Some("None".into()), None, Some("a cached URL".into())]
+        );
+        assert_eq!(
+            *redis.commands.lock().expect("lock mock commands"),
+            ["PING", "MGET"]
         );
     }
 
