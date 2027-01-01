@@ -340,6 +340,7 @@ mod tests {
     }
 
     #[test]
+    #[instrument(skip_all)]
     fn cache_hits_skip_authentication_and_preserve_negative_entries() {
         let mut songs = vec![
             song("Found", None, "Artist"),
@@ -366,6 +367,7 @@ mod tests {
     }
 
     #[test]
+    #[instrument(skip_all)]
     fn duplicate_cold_songs_reuse_results_when_cache_writes_do_not_stick() {
         let mut songs = vec![
             song("Zulu", Some("かな"), "Artist"),

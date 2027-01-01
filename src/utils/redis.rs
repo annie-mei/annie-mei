@@ -379,6 +379,7 @@ mod tests {
     }
 
     #[test]
+    #[instrument(skip_all)]
     fn batch_read_preserves_positions_and_isolates_unreadable_values() {
         let redis = MockRedis::start();
         redis.insert("positive", "a cached URL");
