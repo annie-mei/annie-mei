@@ -112,14 +112,20 @@ impl MalResponse {
     }
 
     /// Format a slice of [`ParsedSong`] values into the Discord display string.
-    /// Spotify URLs, if present, are rendered as hyperlinks on the song name.
+    /// Keep whole song rows (including Spotify links) within Discord's field limit.
     #[instrument(name = "mal_response.format_parsed_songs", skip(songs))]
     pub fn format_parsed_songs(songs: &[ParsedSong]) -> String {
+        const FIELD_LIMIT: usize = 1024;
+        const OMITTED: &str = "… Some theme songs omitted.";
+
         if songs.is_empty() {
             return "No theme songs listed yet.".to_string();
         }
 
         let mut lines: Vec<String> = Vec::with_capacity(songs.len());
+        // Count a separator after each row so the same length includes the
+        // newline before the notice if any rows are dropped.
+        let mut length = 0;
 
         for song in songs {
             let mut line = format!("{}. ", song.display_number);
@@ -141,7 +147,18 @@ impl MalResponse {
                 write!(line, " · {}", episodes).unwrap();
             }
 
+            length += line.chars().count() + 1;
             lines.push(line);
+        }
+
+        if length > FIELD_LIMIT + 1 {
+            let row_budget = FIELD_LIMIT - OMITTED.chars().count();
+            while length > row_budget
+                && let Some(line) = lines.pop()
+            {
+                length -= line.chars().count() + 1;
+            }
+            lines.push(OMITTED.to_string());
         }
 
         lines.join("\n")
