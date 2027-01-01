@@ -5,6 +5,8 @@ use std::{collections::HashSet, fmt::Write};
 use serde::Deserialize;
 use tracing::instrument;
 
+const MAX_SONGS_PER_SECTION: usize = 10;
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct MalResponse {
     id: u32,
@@ -62,8 +64,7 @@ impl MalResponse {
         match songs {
             None => vec![],
             Some(mut songs_list) => {
-                // Only use first 10 entries, because discord hates large embeds
-                songs_list.truncate(10);
+                songs_list.truncate(MAX_SONGS_PER_SECTION);
                 Self::parse_songs(songs_list)
             }
         }
@@ -111,10 +112,27 @@ impl MalResponse {
         result
     }
 
+    #[instrument(skip_all)]
+    pub fn format_song_sections(
+        &self,
+        openings: &[ParsedSong],
+        endings: &[ParsedSong],
+    ) -> (String, String) {
+        let exceeds_song_limit = |original: &Option<Vec<SongInfo>>| {
+            original
+                .as_ref()
+                .is_some_and(|songs| songs.len() > MAX_SONGS_PER_SECTION)
+        };
+        (
+            Self::format_parsed_songs(openings, exceeds_song_limit(&self.opening_themes)),
+            Self::format_parsed_songs(endings, exceeds_song_limit(&self.ending_themes)),
+        )
+    }
+
     /// Format a slice of [`ParsedSong`] values into the Discord display string.
     /// Keep whole song rows (including Spotify links) within Discord's field limit.
     #[instrument(name = "mal_response.format_parsed_songs", skip(songs))]
-    pub fn format_parsed_songs(songs: &[ParsedSong]) -> String {
+    fn format_parsed_songs(songs: &[ParsedSong], omitted_by_count: bool) -> String {
         const FIELD_LIMIT: usize = 1024;
         const OMITTED: &str = "… Some theme songs omitted.";
 
@@ -151,7 +169,7 @@ impl MalResponse {
             lines.push(line);
         }
 
-        if length > FIELD_LIMIT + 1 {
+        if omitted_by_count || length > FIELD_LIMIT + 1 {
             let row_budget = FIELD_LIMIT - OMITTED.chars().count();
             while length > row_budget
                 && let Some(line) = lines.pop()
@@ -482,7 +500,7 @@ mod tests {
                 let songs = parse(&response);
                 assert_eq!(songs.len(), 3, "input: {input:?}");
                 assert_eq!(
-                    MalResponse::format_parsed_songs(&songs),
+                    MalResponse::format_parsed_songs(&songs, false),
                     format!(
                         "7. Stand by Me (スタンド・バイ・ミー) by Ben E. King · eps 2-4\n{expected}\n9. Again by YUI"
                     ),
@@ -778,7 +796,7 @@ mod tests {
     #[test]
     fn format_parsed_songs_uses_friendly_empty_state() {
         assert_eq!(
-            MalResponse::format_parsed_songs(&[]),
+            MalResponse::format_parsed_songs(&[], false),
             "No theme songs listed yet."
         );
     }
@@ -796,7 +814,7 @@ mod tests {
         }];
 
         assert_eq!(
-            MalResponse::format_parsed_songs(&songs),
+            MalResponse::format_parsed_songs(&songs, false),
             "1. Again by YUI · eps 1-14"
         );
     }
