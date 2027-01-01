@@ -151,6 +151,7 @@ impl MalResponse {
     fn split_song_title(song: &str) -> Option<(&str, &str)> {
         let start = song.find(['"', '\''])?;
         let (quote, rest) = song[start..].split_at(1);
+        let quote_char = quote.chars().next()?;
 
         // A closed episode annotation at the very end of the credit,
         // ignoring trailing whitespace.
@@ -158,10 +159,11 @@ impl MalResponse {
             |text: &str| text.starts_with("(ep") && text.trim_end().ends_with(')');
 
         // The artist of a complete credit runs from "by" to the end of the
-        // text: a quoted artist closes on a later quote of its own (further
-        // performers or an annotation may follow), and an unquoted artist
-        // cannot end with the title delimiter, because that apostrophe is
-        // really the title's own closing quote.
+        // text (before any trailing episode annotation). If it ends with the
+        // title's quote delimiter, that trailing quote must close a non-empty
+        // quoted performer inside the credit (such as `"Artist"` or
+        // `Other & "Artist"`), rather than being the title's own closing quote
+        // (such as `on Love'`, `and movin' on'`, or `"Love" Alone'`).
         let complete_credit = |metadata: &str| -> bool {
             let Some(after_by) = metadata.strip_prefix("by") else {
                 return false;
@@ -174,12 +176,10 @@ impl MalResponse {
                 _ => raw_artist,
             }
             .trim();
-            match artist.chars().next() {
-                // A quoted artist closes on a later quote of its own.
-                Some(open @ ('"' | '\'')) => artist.len() >= 2 && artist[1..].contains(open),
-                Some(_) => !artist.ends_with(quote),
-                None => false,
+            if artist.is_empty() {
+                return false;
             }
+            !artist.ends_with(quote_char) || Self::ends_with_closed_quote(artist, quote_char)
         };
 
         // The title's closing quote is the rightmost one followed by a
@@ -204,6 +204,38 @@ impl MalResponse {
             .or(bare_end)
             .map(|end| (&rest[..end], &rest[end + quote.len()..]))
             .or_else(|| rest.rsplit_once(quote))
+    }
+
+    #[instrument(name = "mal_response.ends_with_closed_quote", skip(text))]
+    fn ends_with_closed_quote(text: &str, quote: char) -> bool {
+        let mut open_index: Option<usize> = None;
+        let mut prev: Option<char> = None;
+        let mut chars = text.char_indices().peekable();
+
+        while let Some((index, ch)) = chars.next() {
+            let next = chars.peek().map(|&(_, next_ch)| next_ch);
+            if ch == quote {
+                if let Some(open) = open_index {
+                    let is_internal_apostrophe = quote == '\''
+                        && prev.is_some_and(char::is_alphanumeric)
+                        && next.is_some_and(char::is_alphanumeric);
+                    if !is_internal_apostrophe {
+                        let closed_non_empty = index > open + quote.len_utf8();
+                        open_index = None;
+                        if next.is_none() {
+                            return closed_non_empty;
+                        }
+                    }
+                } else if !prev.is_some_and(char::is_alphanumeric)
+                    && next.is_some_and(|c| !c.is_whitespace() && c != quote)
+                {
+                    open_index = Some(index);
+                }
+            }
+            prev = Some(ch);
+        }
+
+        false
     }
 
     #[instrument(name = "mal_response.get_artist_names", skip(metadata))]
@@ -267,28 +299,130 @@ mod tests {
     #[test]
     fn theme_lists_keep_valid_songs_when_delimiters_are_malformed() {
         let cases = [
-            (r#""Baby君" by Artist"#, "2. Baby君 by Artist"),
-            ("\"", "2. No information available"),
-            (r#""Song" by"#, "2. Song"),
-            (r#""Title )foo(" by Artist"#, "2. Title )foo( by Artist"),
-            (r#": #8 "Song" by Artist"#, "2. Song by Artist"),
+            (
+                r#""Baby君" by Artist"#,
+                "2. Baby君 by Artist",
+                "Baby君",
+                "Baby君",
+                Some("Artist"),
+                None,
+            ),
+            (
+                "\"",
+                "2. No information available",
+                "No information available",
+                "No information available",
+                None,
+                None,
+            ),
+            (r#""Song" by"#, "2. Song", "Song", "Song", None, None),
+            (
+                r#""Title )foo(" by Artist"#,
+                "2. Title )foo( by Artist",
+                "Title )foo(",
+                "Title )foo",
+                Some("Artist"),
+                None,
+            ),
+            (
+                r#": #8 "Song" by Artist"#,
+                "2. Song by Artist",
+                "Song",
+                "Song",
+                Some("Artist"),
+                None,
+            ),
             (
                 "'Gettin' by on Love' by L'Arc-en-Ciel",
                 "2. Gettin' by on Love by L'Arc-en-Ciel",
+                "Gettin' by on Love",
+                "Gettin' by on Love",
+                Some("L'Arc-en-Ciel"),
+                None,
             ),
             (
                 "'Gettin' by on Love' (eps 2-4)",
                 "2. Gettin' by on Love · eps 2-4",
+                "Gettin' by on Love",
+                "Gettin' by on Love",
+                None,
+                Some("eps 2-4"),
             ),
-            ("'Gettin' by on Love'", "2. Gettin' by on Love"),
-            (r#""Song" by "Artist""#, "2. Song by \"Artist\""),
+            (
+                "'Gettin' by on Love'",
+                "2. Gettin' by on Love",
+                "Gettin' by on Love",
+                "Gettin' by on Love",
+                None,
+                None,
+            ),
+            (
+                r#"'Gettin' by "Love" Alone'"#,
+                r#"2. Gettin' by "Love" Alone"#,
+                r#"Gettin' by "Love" Alone"#,
+                r#"Gettin' by "Love" Alone"#,
+                None,
+                None,
+            ),
+            (
+                r#"'Gettin' by "Love" Alone' (eps 2-4)"#,
+                r#"2. Gettin' by "Love" Alone · eps 2-4"#,
+                r#"Gettin' by "Love" Alone"#,
+                r#"Gettin' by "Love" Alone"#,
+                None,
+                Some("eps 2-4"),
+            ),
+            (
+                r#"'Gettin' by "Love" Alone' by Other & 'Artist'"#,
+                r#"2. Gettin' by "Love" Alone by Other & 'Artist'"#,
+                r#"Gettin' by "Love" Alone"#,
+                r#"Gettin' by "Love" Alone"#,
+                Some("Other & 'Artist'"),
+                None,
+            ),
+            (
+                r#""Song" by "Artist""#,
+                r#"2. Song by "Artist""#,
+                "Song",
+                "Song",
+                Some(r#""Artist""#),
+                None,
+            ),
             (
                 r#""Song" by "Artist" (eps 1-2)"#,
-                "2. Song by \"Artist\" · eps 1-2",
+                r#"2. Song by "Artist" · eps 1-2"#,
+                "Song",
+                "Song",
+                Some(r#""Artist""#),
+                Some("eps 1-2"),
+            ),
+            (
+                r#""Song" by Other & "Artist""#,
+                r#"2. Song by Other & "Artist""#,
+                "Song",
+                "Song",
+                Some(r#"Other & "Artist""#),
+                None,
+            ),
+            (
+                r#""Song" by Other & "Artist" (eps 1-2)"#,
+                r#"2. Song by Other & "Artist" · eps 1-2"#,
+                "Song",
+                "Song",
+                Some(r#"Other & "Artist""#),
+                Some("eps 1-2"),
             ),
         ];
 
-        for (input, expected) in cases {
+        for (
+            input,
+            expected,
+            expected_title,
+            expected_romaji,
+            expected_artist,
+            expected_episodes,
+        ) in cases
+        {
             let themes = [
                 r#"#7: "Stand by Me (スタンド・バイ・ミー)" by Ben E. King (eps 2-4)"#,
                 input,
@@ -305,6 +439,7 @@ mod tests {
 
             for parse in [MalResponse::parse_openings, MalResponse::parse_endings] {
                 let songs = parse(&response);
+                assert_eq!(songs.len(), 3, "input: {input:?}");
                 assert_eq!(
                     MalResponse::format_parsed_songs(&songs),
                     format!(
@@ -312,27 +447,83 @@ mod tests {
                     ),
                     "input: {input:?}"
                 );
-                assert_eq!(songs[0].romaji_name, "Stand by Me ");
-                assert_eq!(songs[0].kana_name.as_deref(), Some("スタンド・バイ・ミー"));
-                assert_eq!(songs[1].kana_name, None);
+                assert_eq!(songs[0].display_number, 7, "input: {input:?}");
+                assert_eq!(
+                    songs[0].song_name, "Stand by Me (スタンド・バイ・ミー)",
+                    "input: {input:?}"
+                );
+                assert_eq!(songs[0].romaji_name, "Stand by Me ", "input: {input:?}");
+                assert_eq!(
+                    songs[0].kana_name.as_deref(),
+                    Some("スタンド・バイ・ミー"),
+                    "input: {input:?}"
+                );
+                assert_eq!(
+                    songs[0].artist_names.as_deref(),
+                    Some("Ben E. King"),
+                    "input: {input:?}"
+                );
+                assert_eq!(
+                    songs[0].episode_numbers.as_deref(),
+                    Some("eps 2-4"),
+                    "input: {input:?}"
+                );
+
+                assert_eq!(songs[1].display_number, 2, "input: {input:?}");
+                assert_eq!(songs[1].song_name, expected_title, "input: {input:?}");
+                assert_eq!(songs[1].romaji_name, expected_romaji, "input: {input:?}");
+                assert_eq!(songs[1].kana_name, None, "input: {input:?}");
+                assert_eq!(
+                    songs[1].artist_names.as_deref(),
+                    expected_artist,
+                    "input: {input:?}"
+                );
+                assert_eq!(
+                    songs[1].episode_numbers.as_deref(),
+                    expected_episodes,
+                    "input: {input:?}"
+                );
+
+                assert_eq!(songs[2].display_number, 9, "input: {input:?}");
+                assert_eq!(songs[2].song_name, "Again", "input: {input:?}");
+                assert_eq!(songs[2].romaji_name, "Again", "input: {input:?}");
+                assert_eq!(songs[2].kana_name, None, "input: {input:?}");
+                assert_eq!(
+                    songs[2].artist_names.as_deref(),
+                    Some("YUI"),
+                    "input: {input:?}"
+                );
+                assert_eq!(songs[2].episode_numbers, None, "input: {input:?}");
             }
         }
     }
 
     #[test]
     fn quoted_credits_keep_title_and_artist_across_delimiter_combinations() {
-        let titles = [r#""Song""#, "'Song'", r#""It's a Song""#, "'It's a Song'"];
-        let expected_titles = ["Song", "Song", "It's a Song", "It's a Song"];
+        let titles = [
+            (r#""Song""#, "Song"),
+            ("'Song'", "Song"),
+            (r#""It's a Song""#, "It's a Song"),
+            ("'It's a Song'", "It's a Song"),
+            (r#"'Gettin' by "Love" Alone'"#, r#"Gettin' by "Love" Alone"#),
+        ];
         let artists = [
             "Artist",
             "L'Arc-en-Ciel",
-            "\"Artist\"",
+            r#""Artist""#,
             "'Artist'",
             "'Art'ist'",
-            "\"Artist\" & Other",
+            r#""Artist" & Other"#,
+            "'Artist' & Other",
+            r#"Other & "Artist""#,
+            "Other & 'Artist'",
+            "Other & 'Art'ist'",
+            "L'Arc-en-Ciel & 'Artist'",
+            r#""Artist" & "Other""#,
+            "'Artist' & 'Other'",
         ];
 
-        for (title, expected_title) in titles.iter().zip(expected_titles) {
+        for (title, expected_title) in titles {
             for artist in artists {
                 for (suffix, expected_episodes) in [
                     ("", None),
@@ -352,7 +543,10 @@ mod tests {
                     for parse in [MalResponse::parse_openings, MalResponse::parse_endings] {
                         let songs = parse(&response);
                         assert_eq!(songs.len(), 1, "input: {text}");
+                        assert_eq!(songs[0].display_number, 2, "input: {text}");
                         assert_eq!(songs[0].song_name, expected_title, "input: {text}");
+                        assert_eq!(songs[0].romaji_name, expected_title, "input: {text}");
+                        assert_eq!(songs[0].kana_name, None, "input: {text}");
                         assert_eq!(
                             songs[0].artist_names.as_deref(),
                             Some(artist),
@@ -371,21 +565,29 @@ mod tests {
 
     #[test]
     fn unclosed_kana_annotation_keeps_romaji_search_title() {
+        let theme = serde_json::json!({
+            "id": 1,
+            "anime_id": 5114,
+            "text": r#"#1: "Again (アゲイン" by YUI"#
+        });
         let response: MalResponse = serde_json::from_value(serde_json::json!({
             "id": 5114,
             "title": "Fullmetal Alchemist: Brotherhood",
-            "opening_themes": [
-                { "id": 1, "anime_id": 5114, "text": r#"#1: "Again (アゲイン" by YUI"# }
-            ],
-            "ending_themes": [],
+            "opening_themes": [theme],
+            "ending_themes": [theme],
         }))
         .expect("MAL response should deserialize");
 
-        let songs = MalResponse::parse_openings(&response);
-        assert_eq!(songs[0].song_name, "Again (アゲイン");
-        assert_eq!(songs[0].romaji_name, "Again ");
-        assert_eq!(songs[0].kana_name, None);
-        assert_eq!(songs[0].artist_names.as_deref(), Some("YUI"));
+        for parse in [MalResponse::parse_openings, MalResponse::parse_endings] {
+            let songs = parse(&response);
+            assert_eq!(songs.len(), 1);
+            assert_eq!(songs[0].display_number, 1);
+            assert_eq!(songs[0].song_name, "Again (アゲイン");
+            assert_eq!(songs[0].romaji_name, "Again ");
+            assert_eq!(songs[0].kana_name, None);
+            assert_eq!(songs[0].artist_names.as_deref(), Some("YUI"));
+            assert_eq!(songs[0].episode_numbers, None);
+        }
     }
 
     #[test]
@@ -416,6 +618,67 @@ mod tests {
                 None,
                 Some("eps 2-4"),
             ),
+            (
+                r#"'Gettin' by "Love" Alone'"#,
+                r#"Gettin' by "Love" Alone"#,
+                None,
+                None,
+            ),
+            (
+                r#"'Gettin' by "Love" Alone' (eps 2-4)"#,
+                r#"Gettin' by "Love" Alone"#,
+                None,
+                Some("eps 2-4"),
+            ),
+            (
+                r#"'Gettin' by "Love" Alone' (eps 2-4) "#,
+                r#"Gettin' by "Love" Alone"#,
+                None,
+                Some("eps 2-4"),
+            ),
+            (r#"'Gettin' by "Love"'"#, r#"Gettin' by "Love""#, None, None),
+            (
+                r#"'Gettin' by "Love"' (eps 2-4)"#,
+                r#"Gettin' by "Love""#,
+                None,
+                Some("eps 2-4"),
+            ),
+            (
+                "'Gettin' by 'Love' Alone'",
+                "Gettin' by 'Love' Alone",
+                None,
+                None,
+            ),
+            (
+                "'Gettin' by 'Love' Alone' (eps 2-4)",
+                "Gettin' by 'Love' Alone",
+                None,
+                Some("eps 2-4"),
+            ),
+            (
+                r#""Gettin" by 'Love' Alone""#,
+                r#"Gettin" by 'Love' Alone"#,
+                None,
+                None,
+            ),
+            (
+                r#""Gettin" by 'Love' Alone" (eps 2-4)"#,
+                r#"Gettin" by 'Love' Alone"#,
+                None,
+                Some("eps 2-4"),
+            ),
+            (
+                r#""Gettin" by "Love" Alone""#,
+                r#"Gettin" by "Love" Alone"#,
+                None,
+                None,
+            ),
+            (
+                r#""Gettin" by "Love" Alone" (eps 2-4)"#,
+                r#"Gettin" by "Love" Alone"#,
+                None,
+                Some("eps 2-4"),
+            ),
         ];
 
         for (text, expected_title, expected_artist, expected_episodes) in cases {
@@ -429,6 +692,8 @@ mod tests {
 
             for parse in [MalResponse::parse_openings, MalResponse::parse_endings] {
                 let songs = parse(&response);
+                assert_eq!(songs.len(), 1, "text: {text}");
+                assert_eq!(songs[0].display_number, 1, "text: {text}");
                 assert_eq!(songs[0].song_name, expected_title, "text: {text}");
                 assert_eq!(songs[0].romaji_name, expected_title, "text: {text}");
                 assert_eq!(songs[0].kana_name, None, "text: {text}");
