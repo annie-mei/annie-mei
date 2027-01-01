@@ -216,10 +216,18 @@ impl MalResponse {
             let next = chars.peek().map(|&(_, next_ch)| next_ch);
             if ch == quote {
                 if let Some(open) = open_index {
-                    let is_internal_apostrophe = quote == '\''
-                        && prev.is_some_and(char::is_alphanumeric)
-                        && next.is_some_and(char::is_alphanumeric);
-                    if !is_internal_apostrophe {
+                    let rest_trimmed = text[index + quote.len_utf8()..].trim_start();
+                    // Single-quoted performer names can contain internal or
+                    // possessive apostrophes (such as `'Art'ist'` or
+                    // `'Girls' Generation'`), so only close a single-quoted
+                    // span at the end of the credit or before a separator.
+                    let closes_span = match quote {
+                        '\'' => {
+                            rest_trimmed.is_empty() || rest_trimmed.starts_with(['&', ',', '\''])
+                        }
+                        _ => true,
+                    };
+                    if closes_span {
                         let closed_non_empty = index > open + quote.len_utf8();
                         open_index = None;
                         if next.is_none() {
@@ -412,6 +420,22 @@ mod tests {
                 Some(r#"Other & "Artist""#),
                 Some("eps 1-2"),
             ),
+            (
+                "'Song' by 'Girls' Generation'",
+                "2. Song by 'Girls' Generation'",
+                "Song",
+                "Song",
+                Some("'Girls' Generation'"),
+                None,
+            ),
+            (
+                "'Song' by 'Girls' Generation' (eps 1-2)",
+                "2. Song by 'Girls' Generation' · eps 1-2",
+                "Song",
+                "Song",
+                Some("'Girls' Generation'"),
+                Some("eps 1-2"),
+            ),
         ];
 
         for (
@@ -513,14 +537,21 @@ mod tests {
             r#""Artist""#,
             "'Artist'",
             "'Art'ist'",
+            "'Girls' Generation'",
+            "'Guns N' Roses'",
             r#""Artist" & Other"#,
             "'Artist' & Other",
+            "'Girls' Generation' & Other",
             r#"Other & "Artist""#,
             "Other & 'Artist'",
             "Other & 'Art'ist'",
+            "Other & 'Girls' Generation'",
+            "Other & 'Guns N' Roses'",
             "L'Arc-en-Ciel & 'Artist'",
+            "L'Arc-en-Ciel & 'Girls' Generation'",
             r#""Artist" & "Other""#,
             "'Artist' & 'Other'",
+            "'Girls' Generation' & 'Artist'",
         ];
 
         for (title, expected_title) in titles {
@@ -643,15 +674,17 @@ mod tests {
                 None,
                 Some("eps 2-4"),
             ),
+            ("'Gettin' by 'A' & B'", "Gettin' by 'A' & B", None, None),
             (
-                "'Gettin' by 'Love' Alone'",
-                "Gettin' by 'Love' Alone",
+                "'Gettin' by 'A' & B' (eps 2-4)",
+                "Gettin' by 'A' & B",
                 None,
-                None,
+                Some("eps 2-4"),
             ),
+            ("'Gettin' by 'Love''", "Gettin' by 'Love'", None, None),
             (
-                "'Gettin' by 'Love' Alone' (eps 2-4)",
-                "Gettin' by 'Love' Alone",
+                "'Gettin' by 'Love'' (eps 2-4)",
+                "Gettin' by 'Love'",
                 None,
                 Some("eps 2-4"),
             ),
