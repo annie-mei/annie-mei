@@ -1,7 +1,7 @@
 use crate::{
     models::mal_response::ParsedSong,
     utils::{
-        redis::{check_cache, try_to_cache_response},
+        redis::{check_cache_batch, try_to_cache_response},
         statics::{SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET},
     },
 };
@@ -12,15 +12,10 @@ use rspotify::{
     prelude::*,
 };
 
-use std::env;
+use std::{collections::HashMap, env};
 use tracing::{error, info, instrument};
 
 const MAX_AUTHENTICATION_ATTEMPTS: usize = 2;
-
-enum CacheLookup {
-    Hit(Option<String>),
-    Miss,
-}
 
 enum SearchOutcome {
     Found(String),
@@ -29,7 +24,7 @@ enum SearchOutcome {
 }
 
 trait SpotifyBackend {
-    fn read_cache(&mut self, key: &str) -> CacheLookup;
+    fn read_cache(&mut self, keys: &[&str]) -> Vec<Option<String>>;
     fn authenticate(&mut self) -> bool;
     fn search(&mut self, song_name: &str, artist_name: &str) -> SearchOutcome;
     fn write_cache(&mut self, key: &str, value: &str);
@@ -41,19 +36,13 @@ struct DefaultSpotifyBackend {
 }
 
 impl SpotifyBackend for DefaultSpotifyBackend {
-    #[instrument(name = "spotify.backend.read_cache", skip(self, key), fields(key_len = key.len()))]
-    fn read_cache(&mut self, key: &str) -> CacheLookup {
-        match check_cache(key) {
-            Ok(value) => {
-                info!("Cache hit for {key:#?}");
-                match value.as_str() {
-                    "None" => CacheLookup::Hit(None),
-                    _ => CacheLookup::Hit(Some(value)),
-                }
-            }
+    #[instrument(name = "spotify.backend.read_cache", skip_all, fields(count = keys.len()))]
+    fn read_cache(&mut self, keys: &[&str]) -> Vec<Option<String>> {
+        match check_cache_batch(keys) {
+            Ok(values) => values,
             Err(err) => {
-                info!("Cache miss for {key:#?} with error {err:#?}");
-                CacheLookup::Miss
+                info!(error = %err, "Spotify cache batch unavailable");
+                vec![None; keys.len()]
             }
         }
     }
@@ -165,18 +154,39 @@ fn search_song<B: SpotifyBackend>(
 
 #[instrument(name = "spotify.enrich_songs_backend", skip(songs, backend), fields(count = songs.len()))]
 fn enrich_songs_with_backend<B: SpotifyBackend>(songs: &mut [ParsedSong], backend: &mut B) {
+    // Keep the historical cache key format for compatibility.
+    let song_keys: Vec<_> = songs
+        .iter()
+        .map(|song| {
+            song.artist_names
+                .as_deref()
+                .map(|artist| format!("{}:{:#?}:{}", song.romaji_name, song.kana_name, artist))
+        })
+        .collect();
+    let mut keys: Vec<_> = song_keys.iter().filter_map(Option::as_deref).collect();
+    if keys.is_empty() {
+        return;
+    }
+    keys.sort_unstable();
+    keys.dedup();
+
+    // An absent entry is a miss. A present entry with no URL is a negative hit.
+    let cached = backend.read_cache(&keys);
+    let mut resolved: HashMap<_, _> = keys
+        .into_iter()
+        .zip(cached)
+        .filter_map(|(key, value)| value.map(|value| (key, (value != "None").then_some(value))))
+        .collect();
     let mut authentication = None;
     let mut authentication_attempts = 0;
 
-    for song in songs.iter_mut() {
-        let Some(artist) = song.artist_names.as_deref() else {
+    for (song, cache_key) in songs.iter_mut().zip(&song_keys) {
+        let (Some(artist), Some(cache_key)) = (song.artist_names.as_deref(), cache_key.as_deref())
+        else {
             continue;
         };
-
-        // Keep the historical cache key format for compatibility.
-        let cache_key = format!("{}:{:#?}:{}", song.romaji_name, song.kana_name, artist);
-        if let CacheLookup::Hit(url) = backend.read_cache(&cache_key) {
-            song.spotify_url = url;
+        if let Some(url) = resolved.get(cache_key) {
+            song.spotify_url = url.clone();
             continue;
         }
 
@@ -204,7 +214,8 @@ fn enrich_songs_with_backend<B: SpotifyBackend>(songs: &mut [ParsedSong], backen
             artist,
         );
 
-        backend.write_cache(&cache_key, url.as_deref().unwrap_or("None"));
+        backend.write_cache(cache_key, url.as_deref().unwrap_or("None"));
+        resolved.insert(cache_key, url.clone());
         song.spotify_url = url;
     }
 }
@@ -222,11 +233,11 @@ pub fn enrich_songs_with_spotify(songs: &mut [ParsedSong]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::VecDeque;
 
     #[derive(Default)]
     struct FakeBackend {
-        cache: HashMap<String, Option<String>>,
+        cache: HashMap<String, String>,
         cached_writes: Vec<(String, String)>,
         authentication_count: usize,
         authentication_results: VecDeque<bool>,
@@ -235,11 +246,10 @@ mod tests {
     }
 
     impl SpotifyBackend for FakeBackend {
-        fn read_cache(&mut self, key: &str) -> CacheLookup {
-            match self.cache.get(key) {
-                Some(value) => CacheLookup::Hit(value.clone()),
-                None => CacheLookup::Miss,
-            }
+        fn read_cache(&mut self, keys: &[&str]) -> Vec<Option<String>> {
+            keys.iter()
+                .map(|key| self.cache.get(*key).cloned())
+                .collect()
         }
 
         fn authenticate(&mut self) -> bool {
@@ -337,11 +347,11 @@ mod tests {
         let mut backend = FakeBackend::default();
         backend.cache.insert(
             "Found:None:Artist".to_string(),
-            Some("https://spotify/cached".to_string()),
+            "https://spotify/cached".to_string(),
         );
         backend
             .cache
-            .insert("Missing:None:Artist".to_string(), None);
+            .insert("Missing:None:Artist".to_string(), "None".to_string());
 
         enrich_songs_with_backend(&mut songs, &mut backend);
 
@@ -352,6 +362,41 @@ mod tests {
             Some("https://spotify/cached")
         );
         assert!(songs[1].spotify_url.is_none());
+    }
+
+    #[test]
+    fn duplicate_cold_songs_reuse_results_when_cache_writes_do_not_stick() {
+        let mut songs = vec![
+            song("Zulu", Some("かな"), "Artist"),
+            song("Alpha", None, "Artist"),
+            song("Alpha", None, "Artist"),
+            song("Zulu", Some("かな"), "Artist"),
+        ];
+        let mut backend = FakeBackend {
+            search_results: VecDeque::from([
+                SearchOutcome::NotFound,
+                SearchOutcome::Found("https://spotify/kana".into()),
+                SearchOutcome::NotFound,
+            ]),
+            ..Default::default()
+        };
+
+        enrich_songs_with_backend(&mut songs, &mut backend);
+
+        assert_eq!(
+            songs
+                .iter()
+                .map(|song| song.spotify_url.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("https://spotify/kana"),
+                None,
+                None,
+                Some("https://spotify/kana")
+            ]
+        );
+        assert_eq!(backend.cached_writes.len(), 2);
+        assert_eq!(backend.searches.len(), 3);
     }
 
     #[test]

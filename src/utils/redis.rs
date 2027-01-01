@@ -90,6 +90,17 @@ impl RedisCache {
         connection.query(redis::cmd("GET").arg(key))
     }
 
+    #[instrument(name = "redis.check_cache_batch", skip_all, fields(count = keys.len()))]
+    fn get_many(&self, keys: &[&str]) -> RedisResult<Vec<Option<String>>> {
+        let mut connection = self.connection()?;
+        let values: Vec<redis::Value> = connection.query(redis::cmd("MGET").arg(keys))?;
+        // Decode each reply independently so an unreadable value is only a miss for its key.
+        Ok(values
+            .into_iter()
+            .map(|value| String::from_redis_value(value).ok())
+            .collect())
+    }
+
     #[instrument(name = "redis.cache_response", skip(self, response), fields(key = %key, key_len = key.len(), response_len = response.len()))]
     fn set(&self, key: &str, response: &str) -> RedisResult<()> {
         let mut connection = self.connection()?;
@@ -135,6 +146,11 @@ pub fn check_cache(key: &str) -> RedisResult<String> {
     redis_cache()?.get(key)
 }
 
+#[instrument(name = "redis.check_cache_batch", skip_all, fields(count = keys.len()))]
+pub fn check_cache_batch(keys: &[&str]) -> RedisResult<Vec<Option<String>>> {
+    redis_cache()?.get_many(keys)
+}
+
 #[instrument(name = "redis.cache_response", skip(response), fields(key = %key, key_len = key.len(), response_len = response.len()))]
 fn cache_response(key: &str, response: &str) -> RedisResult<()> {
     redis_cache()?.set(key, response)
@@ -170,7 +186,7 @@ mod tests {
     struct MockRedis {
         address: String,
         accepted_connections: Arc<AtomicUsize>,
-        values: Arc<Mutex<HashMap<String, String>>>,
+        values: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         ttl: Arc<Mutex<Option<u64>>>,
         delay_next_get: Arc<AtomicBool>,
         stopping: Arc<AtomicBool>,
@@ -233,11 +249,11 @@ mod tests {
             format!("redis://{}/", self.address)
         }
 
-        fn insert(&self, key: &str, value: &str) {
+        fn insert(&self, key: &str, value: impl AsRef<[u8]>) {
             self.values
                 .lock()
                 .expect("lock mock values")
-                .insert(key.to_string(), value.to_string());
+                .insert(key.to_string(), value.as_ref().to_vec());
         }
 
         fn delay_next_get(&self) {
@@ -257,7 +273,7 @@ mod tests {
 
     fn serve_connection(
         stream: TcpStream,
-        values: &Mutex<HashMap<String, String>>,
+        values: &Mutex<HashMap<String, Vec<u8>>>,
         ttl: &Mutex<Option<u64>>,
         delay_next_get: &AtomicBool,
     ) {
@@ -272,24 +288,42 @@ mod tests {
                     if delay_next_get.swap(false, Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(2_100));
                     }
-                    match values.lock().expect("lock mock values").get(&command[1]) {
-                        Some(value) => writer
-                            .write_all(format!("${}\r\n{value}\r\n", value.len()).as_bytes())
-                            .expect("reply to GET"),
-                        None => writer.write_all(b"$-1\r\n").expect("reply to GET miss"),
+                    let values = values.lock().expect("lock mock values");
+                    if write_bulk(&mut writer, values.get(&command[1]).map(Vec::as_slice)).is_err()
+                    {
+                        return; // The timeout test closes the socket before this delayed reply.
+                    }
+                }
+                "MGET" => {
+                    let values = values.lock().expect("lock mock values");
+                    write!(writer, "*{}\r\n", command.len() - 1).expect("reply array length");
+                    for key in &command[1..] {
+                        write_bulk(&mut writer, values.get(key).map(Vec::as_slice))
+                            .expect("reply to MGET");
                     }
                 }
                 "SETEX" => {
                     values
                         .lock()
                         .expect("lock mock values")
-                        .insert(command[1].clone(), command[3].clone());
+                        .insert(command[1].clone(), command[3].as_bytes().to_vec());
                     *ttl.lock().expect("lock mock TTL") =
                         Some(command[2].parse().expect("parse SETEX TTL"));
                     writer.write_all(b"+OK\r\n").expect("reply to SETEX");
                 }
                 command => panic!("unexpected Redis command: {command}"),
             }
+        }
+    }
+
+    fn write_bulk(writer: &mut TcpStream, value: Option<&[u8]>) -> std::io::Result<()> {
+        match value {
+            Some(value) => {
+                write!(writer, "${}\r\n", value.len())?;
+                writer.write_all(value)?;
+                writer.write_all(b"\r\n")
+            }
+            None => writer.write_all(b"$-1\r\n"),
         }
     }
 
@@ -325,6 +359,22 @@ mod tests {
         assert_eq!(cache.get("key").expect("read cached value"), "value");
         assert_eq!(*redis.ttl.lock().expect("lock mock TTL"), Some(18_000));
         assert_eq!(redis.accepted_connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn batch_read_preserves_positions_and_isolates_unreadable_values() {
+        let redis = MockRedis::start();
+        redis.insert("positive", "a cached URL");
+        redis.insert("negative", "None");
+        redis.insert("unreadable", [0xff]);
+        let cache = RedisCache::new(&redis.url()).expect("create Redis cache");
+
+        assert_eq!(
+            cache
+                .get_many(&["missing", "negative", "unreadable", "positive"])
+                .expect("read cache batch"),
+            [None, Some("None".into()), None, Some("a cached URL".into())]
+        );
     }
 
     #[test]
