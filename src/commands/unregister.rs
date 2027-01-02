@@ -1,6 +1,9 @@
 use crate::{
-    commands::context::CommandContext,
-    commands::response::CommandResponse,
+    commands::{
+        context::CommandContext,
+        latency::ReplyKind,
+        response::{self, CommandResponse},
+    },
     utils::{
         database::get_pool_from_context,
         privacy::{configure_sentry_scope, hash_user_id},
@@ -149,7 +152,7 @@ fn outcome_from_deletions(deletions: DeletedRegistrations) -> UnregisterOutcome 
 
 #[instrument(name = "command.unregister.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    let _ = interaction.defer_ephemeral(&ctx.http).await;
+    let _ = response::defer(&ctx.http, interaction, true).await;
 
     let user = &interaction.user;
     configure_sentry_scope("Unregister", user.id.get(), None);
@@ -158,7 +161,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let builder = EditInteractionResponse::new().content(
             "Choose `Confirm unlink` to unlink AniList, or `Cancel` to leave it connected.",
         );
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
         return;
     };
 
@@ -168,14 +171,14 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             CommandResponse::Embed(embed) => EditInteractionResponse::new().embed(*embed),
             CommandResponse::Message(content) => EditInteractionResponse::new().content(content),
         };
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Success).await;
         return;
     }
 
     let Some(database_pool) = get_pool_from_context(ctx).await else {
         let builder = EditInteractionResponse::new()
             .content("I can't reach my database right now. Please try again later.");
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Fallback).await;
         return;
     };
 
@@ -199,7 +202,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
                     EditInteractionResponse::new().content(content)
                 }
             };
-            let _ = interaction.edit_response(&ctx.http, builder).await;
+            let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Fallback).await;
             return;
         }
     };
@@ -229,13 +232,18 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         }
     };
 
+    let kind = if outcome == UnregisterOutcome::Failed {
+        ReplyKind::Fallback
+    } else {
+        ReplyKind::Success
+    };
     let builder = match handle_unregister(outcome) {
         CommandResponse::Content(content) => EditInteractionResponse::new().content(content),
         CommandResponse::Embed(embed) => EditInteractionResponse::new().embed(*embed),
         CommandResponse::Message(content) => EditInteractionResponse::new().content(content),
     };
 
-    let _ = interaction.edit_response(&ctx.http, builder).await;
+    let _ = response::edit(&ctx.http, interaction, builder, kind).await;
 }
 
 #[cfg(test)]

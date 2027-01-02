@@ -4,7 +4,8 @@ use crate::{
     commands::{
         context::CommandContext,
         input_validation::{ValidationError, validate_search_term},
-        response::CommandResponse,
+        latency::{self, ReplyKind},
+        response::{self, CommandResponse},
         search::prompts::SEARCH_SYSTEM_PROMPT,
         traits::{AniListSource, MediaDataSource},
     },
@@ -288,7 +289,7 @@ pub fn build_response(
 
 #[instrument(name = "command.search.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    let _ = interaction.defer(&ctx.http).await;
+    let _ = response::defer(&ctx.http, interaction, false).await;
 
     let user = &interaction.user;
 
@@ -297,7 +298,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
     else {
         let builder = EditInteractionResponse::new()
             .content("Describe what you're looking for with `query:<title, vibe, or plot>`.");
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
         return;
     };
     let query = query.clone();
@@ -306,7 +307,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let builder = EditInteractionResponse::new().content(format!(
             "I couldn't use that search: {err}. Try a title, vibe, or short plot description."
         ));
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
         return;
     }
 
@@ -350,12 +351,14 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
                     Ok(intent) => intent,
                     Err(error) => {
                         warn!(error = %error, "Natural-language search parsing failed; falling back to raw query");
+                        latency::used_fallback();
                         fallback_intent(&query)
                     }
                 }
             }
             None => {
                 warn!("LLM client unavailable; falling back to raw query");
+                latency::used_fallback();
                 fallback_intent(&query)
             }
         };
@@ -374,7 +377,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
                 && !is_nsfw_channel(ctx, interaction.channel_id, interaction.guild_id).await =>
         {
             let builder = EditInteractionResponse::new().content(NSFW_NOT_ALLOWED);
-            let _ = interaction.edit_response(&ctx.http, builder).await;
+            let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
             return;
         }
         MediaSearchResult::Manga { manga, .. }
@@ -382,7 +385,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
                 && !is_nsfw_channel(ctx, interaction.channel_id, interaction.guild_id).await =>
         {
             let builder = EditInteractionResponse::new().content(NSFW_NOT_ALLOWED);
-            let _ = interaction.edit_response(&ctx.http, builder).await;
+            let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
             return;
         }
         _ => {}
@@ -395,22 +398,23 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         MediaSearchResult::NotFound => None,
     };
     let response = build_response(result, title_preference);
-    let _result = match response {
+    let kind = response.lookup_reply_kind();
+    let builder = match response {
         CommandResponse::Content(text) | CommandResponse::Message(text) => {
-            let builder = EditInteractionResponse::new().content(match interpretation {
+            EditInteractionResponse::new().content(match interpretation {
                 Some(interpretation) => format!("{interpretation}\n{text}"),
                 None => text,
-            });
-            interaction.edit_response(&ctx.http, builder).await
+            })
         }
         CommandResponse::Embed(embed) => {
             let mut builder = EditInteractionResponse::new().embed(*embed);
             if let Some(interpretation) = interpretation {
                 builder = builder.content(interpretation);
             }
-            interaction.edit_response(&ctx.http, builder).await
+            builder
         }
     };
+    let _ = response::edit(&ctx.http, interaction, builder, kind).await;
 }
 
 #[instrument(name = "command.search.format_interpretation", skip(intent))]

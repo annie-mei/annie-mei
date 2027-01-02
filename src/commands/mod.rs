@@ -3,6 +3,7 @@ pub mod character;
 pub mod context;
 pub mod help;
 pub mod input_validation;
+pub(crate) mod latency;
 pub mod manga;
 pub mod ping;
 pub mod recommend;
@@ -16,6 +17,8 @@ pub mod studio;
 pub mod traits;
 pub mod unregister;
 pub mod whoami;
+
+use std::time::Instant;
 
 use serenity::{
     all::{
@@ -124,10 +127,15 @@ impl BotCommand {
 }
 
 /// Route a slash command through the same catalog used for registration.
-#[instrument(name = "command.dispatch", skip(ctx, interaction), fields(command = %interaction.data.name))]
-pub async fn dispatch_command(ctx: &CommandContext, interaction: &mut CommandInteraction) {
+#[instrument(name = "command.dispatch", skip(ctx, interaction, received), fields(command = %interaction.data.name))]
+pub async fn dispatch_command(
+    ctx: &CommandContext,
+    interaction: &mut CommandInteraction,
+    received: Instant,
+) {
     if let Some(command) = BotCommand::from_name(&interaction.data.name) {
-        command.run(ctx, interaction).await;
+        // Keep the catalog's largest adapter future out of the task-local scopes.
+        latency::track(command, received, Box::pin(command.run(ctx, interaction))).await;
     } else {
         let embed = CreateEmbed::new()
             .title("Error")

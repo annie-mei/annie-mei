@@ -4,6 +4,7 @@ use crate::{
     commands::{
         context::CommandContext,
         input_validation::validate_search_term,
+        latency::ReplyKind,
         response::{CommandResponse, defer_search, edit_search},
         traits::{AniListSource, MediaDataSource},
     },
@@ -88,7 +89,15 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let response = CommandResponse::Content(
             "Tell me which manga to look up with `search:<name or AniList ID>`.".into(),
         );
-        edit_search(&ctx.http, interaction, "manga", ack_at_ms, response).await;
+        edit_search(
+            &ctx.http,
+            interaction,
+            "manga",
+            ack_at_ms,
+            ReplyKind::Rejected,
+            response,
+        )
+        .await;
         return;
     };
     let search_term = search_term.clone();
@@ -97,7 +106,15 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let response = CommandResponse::Content(format!(
             "I couldn't use that search: {err}. Try a manga title or AniList ID."
         ));
-        edit_search(&ctx.http, interaction, "manga", ack_at_ms, response).await;
+        edit_search(
+            &ctx.http,
+            interaction,
+            "manga",
+            ack_at_ms,
+            ReplyKind::Rejected,
+            response,
+        )
+        .await;
         return;
     }
 
@@ -125,6 +142,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             interaction,
             "manga",
             ack_at_ms,
+            ReplyKind::Rejected,
             CommandResponse::Content(NSFW_NOT_ALLOWED.into()),
         )
         .await;
@@ -161,7 +179,8 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         title_preference,
     );
 
-    edit_search(&ctx.http, interaction, "manga", ack_at_ms, response).await;
+    let kind = response.lookup_reply_kind();
+    edit_search(&ctx.http, interaction, "manga", ack_at_ms, kind, response).await;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────

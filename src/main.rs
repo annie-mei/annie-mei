@@ -2,6 +2,7 @@
 
 use std::env;
 use std::sync::Arc;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use sentry::integrations::tracing as sentry_tracing;
@@ -67,6 +68,7 @@ impl EventHandler for Handler {
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         match interaction {
             Interaction::Command(mut command) => {
+                let received = Instant::now();
                 let guild_id = command
                     .guild_id
                     .map(|guild_id| hash_discord_id(guild_id.get()).to_string());
@@ -81,7 +83,7 @@ impl EventHandler for Handler {
                     info!("Received command interaction");
                     self.capture_command_hit(&ctx, &command);
                     let command_ctx = CommandContext::from_serenity(&ctx, &self.anilist);
-                    commands::dispatch_command(&command_ctx, &mut command).await;
+                    commands::dispatch_command(&command_ctx, &mut command, received).await;
                 }
                 .instrument(command_span)
                 .await;

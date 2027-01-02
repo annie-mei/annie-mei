@@ -2,8 +2,9 @@ use crate::{
     commands::{
         context::CommandContext,
         input_validation::validate_search_term,
+        latency::ReplyKind,
         recommend::queries::{fetch_recommendations_by_id, fetch_recommendations_by_search},
-        response::CommandResponse,
+        response::{self, CommandResponse},
     },
     models::{
         anilist_common::TitleVariant,
@@ -140,13 +141,13 @@ pub fn handle_recommend(
 
 #[instrument(name = "command.recommend.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    let _ = interaction.defer(&ctx.http).await;
+    let _ = response::defer(&ctx.http, interaction, false).await;
 
     let Some((media_type, search_term)) = parse_recommend_options(&interaction.data.options) else {
         let builder = EditInteractionResponse::new().content(
             "Choose anime or manga, then tell me what to recommend from with `search:<name or AniList ID>`.",
         );
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
         return;
     };
 
@@ -154,7 +155,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let builder = EditInteractionResponse::new().content(format!(
             "I couldn't use that search: {err}. Try a title or AniList ID."
         ));
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
         return;
     }
 
@@ -182,6 +183,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
     };
     let allow_adult_media =
         is_nsfw_channel(ctx, interaction.channel_id, interaction.guild_id).await;
+    let rejected = !allow_adult_media && media.as_ref().is_some_and(RecommendationMedia::is_adult);
     let response = handle_recommend(
         media,
         media_type,
@@ -190,16 +192,18 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         allow_adult_media,
     );
 
-    let _result = match response {
-        CommandResponse::Content(text) | CommandResponse::Message(text) => {
-            let builder = EditInteractionResponse::new().content(text);
-            interaction.edit_response(&ctx.http, builder).await
-        }
-        CommandResponse::Embed(embed) => {
-            let builder = EditInteractionResponse::new().embed(*embed);
-            interaction.edit_response(&ctx.http, builder).await
-        }
+    let kind = if rejected {
+        ReplyKind::Rejected
+    } else {
+        response.lookup_reply_kind()
     };
+    let builder = match response {
+        CommandResponse::Content(text) | CommandResponse::Message(text) => {
+            EditInteractionResponse::new().content(text)
+        }
+        CommandResponse::Embed(embed) => EditInteractionResponse::new().embed(*embed),
+    };
+    let _ = response::edit(&ctx.http, interaction, builder, kind).await;
 }
 
 #[instrument(name = "command.recommend.fetch", skip(client, search_term), fields(media_type = ?media_type, search_len = search_term.len()))]

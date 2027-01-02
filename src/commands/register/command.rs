@@ -1,5 +1,9 @@
 use crate::{
-    commands::context::CommandContext,
+    commands::{
+        context::CommandContext,
+        latency::{self, ReplyKind},
+        response,
+    },
     models::db::oauth_credential::OAuthCredential,
     utils::{
         database::get_pool_from_context,
@@ -85,7 +89,7 @@ fn handle_register_error(err: &OAuthContextError) -> RegisterResponse {
 
 #[instrument(name = "command.register.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    let _ = interaction.defer_ephemeral(&ctx.http).await;
+    let _ = response::defer(&ctx.http, interaction, true).await;
 
     let discord_id = interaction.user.id;
     configure_sentry_scope("Register", discord_id.get(), None);
@@ -97,7 +101,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         );
         let response = handle_lookup_error();
         let builder = EditInteractionResponse::new().content(response.content);
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Fallback).await;
         return;
     };
 
@@ -124,6 +128,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
                         handle_register(oauth_url.as_ref(), config.ttl_seconds)
                     }
                     Err(err) => {
+                        latency::used_fallback();
                         error!(
                             error = %err,
                             discord_user_id = %hash_user_id(discord_id.get()),
@@ -134,6 +139,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
                 }
             }
             None => {
+                latency::used_fallback();
                 error!(
                     discord_user_id = %hash_user_id(discord_id.get()),
                     "OAuth configuration not found in context"
@@ -142,6 +148,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             }
         },
         Err(err) => {
+            latency::used_fallback();
             error!(
                 error = %err,
                 discord_user_id = %hash_user_id(discord_id.get()),
@@ -157,7 +164,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         builder = builder.button(CreateButton::new_link(url).label("Link AniList Account"));
     }
 
-    if let Err(err) = interaction.edit_response(&ctx.http, builder).await {
+    if let Err(err) = response::edit(&ctx.http, interaction, builder, ReplyKind::Success).await {
         error!(
             error = %err,
             discord_user_id = %hash_user_id(discord_id.get()),

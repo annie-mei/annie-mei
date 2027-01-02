@@ -1,4 +1,7 @@
-use crate::utils::requests::anilist::{AniListClient, AniListRequestError};
+use crate::{
+    commands::latency,
+    utils::requests::anilist::{AniListClient, AniListRequestError},
+};
 
 use serde_json::json;
 use tracing::{info, instrument, warn};
@@ -250,6 +253,7 @@ pub(crate) async fn fetch_by_name_with_degradation(
                     ?http_status,
                     "Romaji lookup failed; serving uncached native AniList results"
                 );
+                latency::used_fallback();
                 return Ok((fallback, true));
             }
             failure => return failure.map(|(body, _)| (body, false)),

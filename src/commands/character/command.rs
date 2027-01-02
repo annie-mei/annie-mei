@@ -2,6 +2,7 @@ use crate::{
     commands::{
         context::CommandContext,
         input_validation::validate_search_term,
+        latency::ReplyKind,
         response::{CommandResponse, defer_search, edit_search},
         traits::{AniListSource, CharacterDataSource},
     },
@@ -98,7 +99,15 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let response = CommandResponse::Content(
             "Tell me which character to look up with `search:<name or AniList ID>`.".into(),
         );
-        edit_search(&ctx.http, interaction, "character", ack_at_ms, response).await;
+        edit_search(
+            &ctx.http,
+            interaction,
+            "character",
+            ack_at_ms,
+            ReplyKind::Rejected,
+            response,
+        )
+        .await;
         return;
     };
 
@@ -106,7 +115,15 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let response = CommandResponse::Content(format!(
             "I couldn't use that search: {err}. Try a character name or AniList ID."
         ));
-        edit_search(&ctx.http, interaction, "character", ack_at_ms, response).await;
+        edit_search(
+            &ctx.http,
+            interaction,
+            "character",
+            ack_at_ms,
+            ReplyKind::Rejected,
+            response,
+        )
+        .await;
         return;
     }
 
@@ -136,6 +153,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             interaction,
             "character",
             ack_at_ms,
+            ReplyKind::Rejected,
             CommandResponse::Content(NSFW_NOT_ALLOWED.into()),
         )
         .await;
@@ -144,7 +162,16 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
 
     let response = handle_character(character_result, allow_adult_media, allow_spoilers);
 
-    edit_search(&ctx.http, interaction, "character", ack_at_ms, response).await;
+    let kind = response.lookup_reply_kind();
+    edit_search(
+        &ctx.http,
+        interaction,
+        "character",
+        ack_at_ms,
+        kind,
+        response,
+    )
+    .await;
 }
 
 #[cfg(test)]

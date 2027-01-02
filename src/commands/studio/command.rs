@@ -2,7 +2,8 @@ use crate::{
     commands::{
         context::CommandContext,
         input_validation::validate_search_term,
-        response::CommandResponse,
+        latency::ReplyKind,
+        response::{self, CommandResponse},
         studio::fetcher::{StudioFetchError, fetch_studio},
     },
     models::anilist_studio::Studio,
@@ -62,12 +63,12 @@ pub fn handle_studio(result: Result<Option<Studio>, StudioFetchError>) -> Comman
 
 #[instrument(name = "command.studio.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    let _ = interaction.defer(&ctx.http).await;
+    let _ = response::defer(&ctx.http, interaction, false).await;
 
     let Some(search_term) = parse_studio_options(&interaction.data.options) else {
         let builder = EditInteractionResponse::new()
             .content("Tell me which studio to look up with `search:<name or AniList ID>`.");
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
         return;
     };
 
@@ -75,7 +76,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let builder = EditInteractionResponse::new().content(format!(
             "I couldn't use that search: {error}. Try a studio name or AniList ID."
         ));
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
         return;
     }
 
@@ -87,20 +88,15 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
     info!(search_len = search_term.len(), "Got command 'studio'");
 
     let response = handle_studio(fetch_studio(&ctx.anilist, &search_term).await);
-    let result = match response {
+    let kind = response.lookup_reply_kind();
+    let builder = match response {
         CommandResponse::Content(text) | CommandResponse::Message(text) => {
-            interaction
-                .edit_response(&ctx.http, EditInteractionResponse::new().content(text))
-                .await
+            EditInteractionResponse::new().content(text)
         }
-        CommandResponse::Embed(embed) => {
-            interaction
-                .edit_response(&ctx.http, EditInteractionResponse::new().embed(*embed))
-                .await
-        }
+        CommandResponse::Embed(embed) => EditInteractionResponse::new().embed(*embed),
     };
 
-    if let Err(error) = result {
+    if let Err(error) = response::edit(&ctx.http, interaction, builder, kind).await {
         error!(error = %error, "Failed to edit studio command response");
     }
 }

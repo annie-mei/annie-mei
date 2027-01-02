@@ -2,6 +2,8 @@ use crate::{
     commands::{
         context::CommandContext,
         input_validation::validate_search_term,
+        latency::{ReplyKind, spawn_song_blocking},
+        response,
         songs::fetcher::{SongFetchResult, fetcher as SongFetcher},
     },
     models::mal_response::{MalResponse, ParsedSong},
@@ -21,7 +23,6 @@ use serenity::{
     model::application::CommandOptionType,
 };
 
-use tokio::task;
 use tracing::{error, info, instrument};
 
 const SEARCH_OPTION: &str = "search";
@@ -52,14 +53,14 @@ fn parse_songs_options(options: &[CommandDataOption]) -> Option<String> {
 
 #[instrument(name = "command.songs.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    let _ = interaction.defer(&ctx.http).await;
+    let _ = response::defer(&ctx.http, interaction, false).await;
 
     let user = &interaction.user;
 
     let Some(search_term) = parse_songs_options(&interaction.data.options) else {
         let builder = EditInteractionResponse::new()
             .content("Tell me what to look up with `search:<anime title or AniList ID>`.");
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
         return;
     };
 
@@ -71,20 +72,20 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         let builder = EditInteractionResponse::new().content(format!(
             "I couldn't use that search: {err}. Try an anime title or AniList ID."
         ));
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Rejected).await;
         return;
     }
 
     let response = SongFetcher(&ctx.anilist, CommandDataOptionValue::String(search_term)).await;
 
-    let _songs_response = match response {
+    let (builder, kind) = match response {
         SongFetchResult::Found(mal_response) => {
             // Pure parsing — no I/O, no spawn_blocking needed
             let openings = mal_response.parse_openings();
             let endings = mal_response.parse_endings();
 
             // Narrow spawn_blocking: only the sync Spotify + Redis I/O
-            let (openings, endings) = match task::spawn_blocking(move || {
+            let (openings, endings) = match spawn_song_blocking(move || {
                 enrich_song_sections(openings, endings)
             })
             .await
@@ -95,7 +96,8 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
                     let builder = EditInteractionResponse::new().content(
                         "I found the anime, but something went wrong while checking theme song links. Please try again later.",
                     );
-                    let _ = interaction.edit_response(&ctx.http, builder).await;
+                    let _ =
+                        response::edit(&ctx.http, interaction, builder, ReplyKind::Fallback).await;
                     return;
                 }
             };
@@ -106,24 +108,25 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
                 &openings,
                 &endings,
             ));
-            interaction.edit_response(&ctx.http, builder).await
+            (builder, ReplyKind::Success)
         }
         SongFetchResult::AnimeNotFound => {
             let builder = EditInteractionResponse::new().content(NOT_FOUND_ANIME);
-            interaction.edit_response(&ctx.http, builder).await
+            (builder, ReplyKind::Fallback)
         }
         SongFetchResult::AnimeNotFoundOnMal => {
             let builder = EditInteractionResponse::new().content(
                 "I found that anime on AniList, but couldn't find a MyAnimeList page for its theme songs.",
             );
-            interaction.edit_response(&ctx.http, builder).await
+            (builder, ReplyKind::Fallback)
         }
         SongFetchResult::FetchError => {
             let builder = EditInteractionResponse::new()
                 .content("I couldn't fetch theme song data right now. Please try again later.");
-            interaction.edit_response(&ctx.http, builder).await
+            (builder, ReplyKind::Fallback)
         }
     };
+    let _ = response::edit(&ctx.http, interaction, builder, kind).await;
 }
 
 #[instrument(skip_all)]

@@ -1,6 +1,6 @@
 use crate::{commands::context::CommandContext, utils::privacy::configure_sentry_scope};
 
-use super::response::CommandResponse;
+use super::response::{self, CommandResponse};
 
 use serenity::{
     all::{CommandInteraction, CreateInteractionResponse, CreateInteractionResponseMessage},
@@ -51,7 +51,7 @@ pub async fn run_with_http(http: &Http, interaction: &CommandInteraction) -> ser
     let response_message = CreateInteractionResponseMessage::new().content(text);
     let response = CreateInteractionResponse::Message(response_message);
 
-    interaction.create_response(http, response).await
+    response::reply(http, interaction, response).await
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────

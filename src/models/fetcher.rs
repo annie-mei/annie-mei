@@ -2,6 +2,7 @@ use crate::{
     commands::{
         anime::queries::{FETCH_ANIME, FETCH_ANIME_BY_ID},
         character::queries::{FETCH_CHARACTER, FETCH_CHARACTER_BY_ID},
+        latency::{CacheEntry, song_cache_entry, spawn_song_blocking},
         manga::queries::{FETCH_MANGA, FETCH_MANGA_BY_ID},
     },
     models::{
@@ -23,7 +24,6 @@ use crate::{
 
 use redis::RedisResult;
 use serde::de::DeserializeOwned;
-use tokio::task;
 use tracing::{debug, error, info, instrument, warn};
 
 pub struct AnimeConfig {
@@ -56,21 +56,23 @@ pub trait Response {
     fn get_search_query(&self) -> String;
 }
 
-#[instrument(name = "anilist.fetch_cached_search", skip(fetch, is_cacheable))]
+#[instrument(name = "anilist.fetch_cached_search", skip_all)]
 async fn fetch_search<T: DeserializeOwned>(
     cache_key: Option<String>,
     fetch: impl Future<Output = Result<(String, bool), AniListRequestError>>,
     is_cacheable: impl Fn(&str) -> bool,
 ) -> Option<T> {
     if let Some(lookup_key) = cache_key.clone() {
-        match task::spawn_blocking(move || read_cached_anilist_response(lookup_key)).await {
+        match spawn_song_blocking(move || read_cached_anilist_response(lookup_key)).await {
             Ok(Ok(cached)) => {
                 if is_cacheable(&cached)
                     && let Ok(response) = serde_json::from_str(&cached)
                 {
+                    song_cache_entry(CacheEntry::Hit);
                     info!("AniList search cache hit");
                     return Some(response);
                 }
+                song_cache_entry(CacheEntry::Error);
                 warn!("Ignoring unusable AniList search cache entry");
             }
             Ok(Err(err)) => info!(error = %err, "AniList search cache miss"),
@@ -103,27 +105,21 @@ async fn fetch_search<T: DeserializeOwned>(
     Some(response)
 }
 
-#[instrument(
-    name = "anilist.write_cache_async",
-    skip(cache_key, response),
-    fields(cache_key = %cache_key)
-)]
+#[instrument(name = "anilist.write_cache_async", skip_all)]
 async fn write_cached_anilist_response_async(cache_key: String, response: String) {
-    let cache_key_for_write = cache_key.clone();
     if let Err(err) =
-        task::spawn_blocking(move || write_cached_anilist_response(cache_key_for_write, response))
-            .await
+        spawn_song_blocking(move || write_cached_anilist_response(cache_key, response)).await
     {
-        error!(error = %err, cache_key = %cache_key, "Failed to cache AniList response");
+        error!(error = %err, "Failed to cache AniList response");
     }
 }
 
-#[instrument(name = "anilist.read_cache_blocking", skip(cache_key), fields(cache_key = %cache_key))]
+#[instrument(name = "anilist.read_cache_blocking", skip_all)]
 fn read_cached_anilist_response(cache_key: String) -> RedisResult<String> {
     check_cache(&cache_key)
 }
 
-#[instrument(name = "anilist.write_cache_blocking", skip(cache_key, response), fields(cache_key = %cache_key))]
+#[instrument(name = "anilist.write_cache_blocking", skip_all)]
 fn write_cached_anilist_response(cache_key: String, response: String) {
     try_to_cache_response(&cache_key, &response)
 }

@@ -3,7 +3,10 @@ use redis::{Cmd, Connection, ConnectionLike, ErrorKind, FromRedisValue, RedisErr
 use std::{env, sync::LazyLock, time::Duration};
 use tracing::{info, instrument};
 
-use crate::utils::{statics::REDIS_URL, tls::install_rustls_crypto_provider};
+use crate::{
+    commands::latency::{CacheEntry, SongStage, song_cache_entry, song_io_finish, song_io_start},
+    utils::{statics::REDIS_URL, tls::install_rustls_crypto_provider},
+};
 
 const CACHE_TTL_SECONDS: u64 = 18_000;
 const REDIS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -84,32 +87,43 @@ impl RedisCache {
         Ok(Self { pool })
     }
 
-    #[instrument(name = "redis.check_cache", skip(self), fields(key = %key, key_len = key.len()))]
+    #[instrument(name = "redis.check_cache", skip_all)]
     fn get(&self, key: &str) -> RedisResult<String> {
-        let mut connection = self.connection()?;
-        connection.query(redis::cmd("GET").arg(key))
+        let started = song_io_start();
+        let result = self
+            .connection()
+            .and_then(|mut connection| connection.query(redis::cmd("GET").arg(key)));
+        song_io_finish(SongStage::RedisRead, started, result.is_err());
+        result.and_then(|value| decode_cache_entry(value, false))
     }
 
     #[instrument(name = "redis.check_cache_batch", skip_all, fields(count = keys.len()))]
     fn get_many(&self, keys: &[&str]) -> RedisResult<Vec<Option<String>>> {
-        let mut connection = self.connection()?;
-        let values: Vec<redis::Value> = connection.query(redis::cmd("MGET").arg(keys))?;
+        let started = song_io_start();
+        let result = self.connection().and_then(|mut connection| {
+            connection.query::<Vec<redis::Value>>(redis::cmd("MGET").arg(keys))
+        });
+        song_io_finish(SongStage::RedisRead, started, result.is_err());
         // Decode each reply independently so an unreadable value is only a miss for its key.
-        Ok(values
+        Ok(result?
             .into_iter()
-            .map(|value| String::from_redis_value(value).ok())
+            .map(|value| decode_cache_entry(value, true).ok())
             .collect())
     }
 
-    #[instrument(name = "redis.cache_response", skip(self, response), fields(key = %key, key_len = key.len(), response_len = response.len()))]
+    #[instrument(name = "redis.cache_response", skip_all)]
     fn set(&self, key: &str, response: &str) -> RedisResult<()> {
-        let mut connection = self.connection()?;
-        connection.query(
-            redis::cmd("SETEX")
-                .arg(key)
-                .arg(CACHE_TTL_SECONDS)
-                .arg(response),
-        )
+        let started = song_io_start();
+        let result = self.connection().and_then(|mut connection| {
+            connection.query(
+                redis::cmd("SETEX")
+                    .arg(key)
+                    .arg(CACHE_TTL_SECONDS)
+                    .arg(response),
+            )
+        });
+        song_io_finish(SongStage::RedisWrite, started, result.is_err());
+        result
     }
 
     #[instrument(name = "redis.get_pooled_connection", skip(self))]
@@ -122,6 +136,21 @@ impl RedisCache {
             ))
         })
     }
+}
+
+#[instrument(skip_all, level = "trace")]
+fn decode_cache_entry(value: redis::Value, spotify: bool) -> RedisResult<String> {
+    let missing = matches!(value, redis::Value::Nil);
+    let result = String::from_redis_value(value);
+    match &result {
+        _ if missing => song_cache_entry(CacheEntry::Miss),
+        Ok(text) if spotify && text == "None" => song_cache_entry(CacheEntry::NegativeHit),
+        Ok(_) if spotify => song_cache_entry(CacheEntry::Hit),
+        // AniList records a hit only after validating the decoded value.
+        Ok(_) => {}
+        Err(_) => song_cache_entry(CacheEntry::Error),
+    }
+    result.map_err(Into::into)
 }
 
 static REDIS_CACHE: LazyLock<Result<RedisCache, String>> = LazyLock::new(|| {
@@ -141,29 +170,34 @@ fn redis_cache() -> RedisResult<&'static RedisCache> {
     })
 }
 
-#[instrument(name = "redis.check_cache", fields(key = %key, key_len = key.len()))]
+#[instrument(name = "redis.check_cache", skip_all)]
 pub fn check_cache(key: &str) -> RedisResult<String> {
-    redis_cache()?.get(key)
+    let cache = redis_cache().inspect_err(|_| song_cache_entry(CacheEntry::Error))?;
+    cache.get(key)
 }
 
 #[instrument(name = "redis.check_cache_batch", skip_all, fields(count = keys.len()))]
 pub fn check_cache_batch(keys: &[&str]) -> RedisResult<Vec<Option<String>>> {
-    redis_cache()?.get_many(keys)
+    let cache = redis_cache().inspect_err(|_| song_cache_entry(CacheEntry::Error))?;
+    cache.get_many(keys)
 }
 
-#[instrument(name = "redis.cache_response", skip(response), fields(key = %key, key_len = key.len(), response_len = response.len()))]
+#[instrument(name = "redis.cache_response", skip_all)]
 fn cache_response(key: &str, response: &str) -> RedisResult<()> {
-    redis_cache()?.set(key, response)
+    let started = song_io_start();
+    let cache =
+        redis_cache().inspect_err(|_| song_io_finish(SongStage::RedisWrite, started, true))?;
+    cache.set(key, response)
 }
 
-#[instrument(name = "redis.try_cache_response", skip(response), fields(key = %key, key_len = key.len(), response_len = response.len()))]
+#[instrument(name = "redis.try_cache_response", skip_all)]
 pub fn try_to_cache_response(key: &str, response: &str) {
     match cache_response(key, response) {
         Ok(()) => {
-            info!("Successfully cached {:#?}", key);
+            info!("Successfully cached Redis response");
         }
-        Err(e) => {
-            info!("Failed to cache {:#?} with error {:#?}", key, e);
+        Err(error) => {
+            info!(kind = ?error.kind(), "Failed to cache Redis response");
         }
     }
 }
@@ -181,6 +215,13 @@ mod tests {
         },
         thread,
         time::Instant,
+    };
+    use tracing::{Instrument, instrument::WithSubscriber};
+    use tracing_subscriber::{filter::LevelFilter, prelude::*};
+
+    use crate::commands::{
+        BotCommand,
+        latency::{spawn_song_blocking, tests::capture_logs, track},
     };
 
     struct MockRedis {
@@ -427,17 +468,57 @@ mod tests {
         server.join().expect("stop stalled Redis");
     }
 
-    #[test]
-    fn timed_out_connection_is_not_reused() {
+    #[tokio::test]
+    #[instrument(skip_all)]
+    async fn timed_out_connection_is_not_reused_and_song_logs_the_cache_error() {
         let redis = MockRedis::start();
         redis.insert("slow", "stale");
         redis.insert("fresh", "fresh");
+        redis.insert("negative", "None");
         redis.delay_next_get();
         let cache = RedisCache::new(&redis.url()).expect("create Redis cache");
 
-        assert!(cache.get("slow").is_err());
-        assert_eq!(cache.get("fresh").expect("read fresh value"), "fresh");
+        let logs = capture_logs(
+            async {
+                track(BotCommand::Songs, Instant::now(), async {
+                    spawn_song_blocking(move || {
+                        assert_eq!(
+                            tracing::Span::current().metadata().map(|meta| meta.name()),
+                            Some("song_fixture")
+                        );
+                        assert!(cache.get("slow").is_err());
+                        assert_eq!(
+                            cache
+                                .get_many(&["fresh", "negative", "absent"])
+                                .expect("read fresh connection"),
+                            [Some("fresh".into()), Some("None".into()), None],
+                        );
+                    })
+                    .await
+                    .expect("blocking cache work");
+                })
+                .instrument(tracing::info_span!("song_fixture"))
+                .await;
+            }
+            .with_subscriber(tracing_subscriber::registry().with(LevelFilter::INFO)),
+        )
+        .await;
+
         assert_eq!(redis.accepted_connections.load(Ordering::Relaxed), 2);
+        let fields = &logs[1].attributes;
+        assert_eq!(fields["cache_read_errors"], 1_u64.into());
+        assert_eq!(fields["cache_misses"], 1_u64.into());
+        assert_eq!(fields["cache_hits"], 1_u64.into());
+        assert_eq!(fields["cache_negative_hits"], 1_u64.into());
+        assert!(
+            fields["redis_read_ms"]
+                .0
+                .as_f64()
+                .expect("numeric duration")
+                >= 1_500.0
+        );
+        assert_eq!(fields["spotify_ms"], 0.0.into());
+        assert_eq!(fields["redis_write_ms"], 0.0.into());
         thread::sleep(Duration::from_millis(150));
     }
 }
