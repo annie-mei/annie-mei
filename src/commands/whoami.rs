@@ -1,6 +1,9 @@
 use crate::{
-    commands::context::CommandContext,
-    commands::response::CommandResponse,
+    commands::{
+        context::CommandContext,
+        latency::ReplyKind,
+        response::{self, CommandResponse},
+    },
     models::db::oauth_credential::OAuthCredential,
     utils::{
         database::get_pool_from_context,
@@ -34,7 +37,7 @@ pub fn handle_whoami(profile: Option<OAuthCredential>) -> CommandResponse {
 
 #[instrument(name = "command.whoami.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    let _ = interaction.defer_ephemeral(&ctx.http).await;
+    let _ = response::defer(&ctx.http, interaction, true).await;
 
     let user = &interaction.user;
     configure_sentry_scope("WhoAmI", user.id.get(), None);
@@ -42,12 +45,17 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
     let Some(database_pool) = get_pool_from_context(ctx).await else {
         let builder = EditInteractionResponse::new()
             .content("I can't reach my database right now. Please try again later.");
-        let _ = interaction.edit_response(&ctx.http, builder).await;
+        let _ = response::edit(&ctx.http, interaction, builder, ReplyKind::Fallback).await;
         return;
     };
 
     let discord_id = user.id;
     let db_result = OAuthCredential::get_by_discord_id(discord_id, &database_pool).await;
+    let kind = if db_result.is_ok() {
+        ReplyKind::Success
+    } else {
+        ReplyKind::Fallback
+    };
 
     let response = match db_result {
         Ok(profile) => handle_whoami(profile),
@@ -70,7 +78,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         CommandResponse::Message(content) => EditInteractionResponse::new().content(content),
     };
 
-    let _ = interaction.edit_response(&ctx.http, builder).await;
+    let _ = response::edit(&ctx.http, interaction, builder, kind).await;
 }
 
 #[cfg(test)]

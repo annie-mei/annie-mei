@@ -14,12 +14,17 @@
 //! 3. Write tests against the core handler — no Discord token needed.
 
 use serenity::{
-    all::{CommandInteraction, CreateEmbed, EditInteractionResponse},
+    all::{
+        CommandInteraction, CreateEmbed, CreateInteractionResponse, EditInteractionResponse,
+        Message,
+    },
     http::{Http, HttpError},
 };
 use tracing::{info, instrument};
 
 use crate::utils::statics::INVOCATION_ID;
+
+use super::latency::{self, ReplyKind};
 
 /// The intended response from a slash-command handler.
 ///
@@ -46,6 +51,56 @@ pub enum CommandResponse {
     Embed(Box<CreateEmbed>),
 }
 
+impl CommandResponse {
+    #[instrument(skip_all, level = "trace")]
+    pub(super) fn lookup_reply_kind(&self) -> ReplyKind {
+        match self {
+            Self::Embed(_) => ReplyKind::Success,
+            Self::Content(_) | Self::Message(_) => ReplyKind::Fallback,
+        }
+    }
+}
+
+#[instrument(skip_all, level = "trace")]
+pub(super) async fn defer(
+    http: &Http,
+    interaction: &CommandInteraction,
+    ephemeral: bool,
+) -> serenity::Result<()> {
+    latency::discord(true, None, async {
+        if ephemeral {
+            interaction.defer_ephemeral(http).await
+        } else {
+            interaction.defer(http).await
+        }
+    })
+    .await
+}
+
+#[instrument(skip_all, level = "trace")]
+pub(super) async fn reply(
+    http: &Http,
+    interaction: &CommandInteraction,
+    response: CreateInteractionResponse,
+) -> serenity::Result<()> {
+    latency::discord(
+        true,
+        Some(ReplyKind::Success),
+        interaction.create_response(http, response),
+    )
+    .await
+}
+
+#[instrument(skip_all, level = "trace")]
+pub(super) async fn edit(
+    http: &Http,
+    interaction: &CommandInteraction,
+    response: EditInteractionResponse,
+    kind: ReplyKind,
+) -> serenity::Result<Message> {
+    latency::discord(false, Some(kind), interaction.edit_response(http, response)).await
+}
+
 /// Record Discord's acknowledgement separately from the eventual reply.
 #[instrument(skip(http, interaction))]
 pub(super) async fn defer_search(
@@ -53,7 +108,7 @@ pub(super) async fn defer_search(
     interaction: &CommandInteraction,
     command: &'static str,
 ) -> Option<i64> {
-    let result = interaction.defer(http).await;
+    let result = defer(http, interaction, false).await;
     let ack_at_ms = chrono::Utc::now().timestamp_millis();
     record_delivery(
         command,
@@ -70,6 +125,7 @@ pub(super) async fn edit_search(
     interaction: &CommandInteraction,
     command: &'static str,
     ack_at_ms: i64,
+    kind: ReplyKind,
     response: CommandResponse,
 ) {
     let (edit, expected_embed) = match response {
@@ -78,7 +134,7 @@ pub(super) async fn edit_search(
             (EditInteractionResponse::new().content(text), false)
         }
     };
-    let outcome = match interaction.edit_response(http, edit).await {
+    let outcome = match self::edit(http, interaction, edit, kind).await {
         Ok(reply) if expected_embed && reply.embeds.len() == 1 => "expected",
         Ok(_) if expected_embed => "unexpected",
         Ok(_) => "fallback",

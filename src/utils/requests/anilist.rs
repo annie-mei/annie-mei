@@ -5,7 +5,10 @@ use serde_json::Value;
 use tracing::instrument;
 use url::Url;
 
-use crate::utils::tls::install_rustls_crypto_provider;
+use crate::{
+    commands::latency::{SongStage, song_io_finish, song_io_start},
+    utils::tls::install_rustls_crypto_provider,
+};
 
 #[derive(Debug)]
 pub enum AniListRequestError {
@@ -74,29 +77,35 @@ impl AniListClient {
     /// Return the raw response so each query can handle partial GraphQL results.
     #[instrument(name = "http.anilist.send_request", skip(self, json))]
     pub async fn send_request(&self, json: Value) -> Result<String, AniListRequestError> {
-        let response = self
-            .http
-            .post(self.endpoint.clone())
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .body(json.to_string())
-            .send()
-            .await
-            .map_err(|error| AniListRequestError::RequestFailed(error.to_string()))?;
+        let started = song_io_start();
+        let result = async {
+            let response = self
+                .http
+                .post(self.endpoint.clone())
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .body(json.to_string())
+                .send()
+                .await
+                .map_err(|error| AniListRequestError::RequestFailed(error.to_string()))?;
 
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|error| AniListRequestError::ResponseBodyReadFailed(error.to_string()))?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .map_err(|error| AniListRequestError::ResponseBodyReadFailed(error.to_string()))?;
 
-        if !status.is_success() {
-            return Err(AniListRequestError::NonSuccessStatus {
-                status: status.as_u16(),
-                body,
-            });
+            if !status.is_success() {
+                return Err(AniListRequestError::NonSuccessStatus {
+                    status: status.as_u16(),
+                    body,
+                });
+            }
+
+            Ok(body)
         }
-
-        Ok(body)
+        .await;
+        song_io_finish(SongStage::AniList, started, result.is_err());
+        result
     }
 }

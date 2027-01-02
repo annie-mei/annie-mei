@@ -9,6 +9,8 @@ use serenity::{
 };
 use tracing::{error, instrument, warn};
 
+use super::response;
+
 pub fn register() -> CreateCommand {
     CreateCommand::new("help").description("Show Annie Mei commands and tips")
 }
@@ -57,7 +59,7 @@ pub async fn run(ctx: &CommandContext, interaction: &CommandInteraction) {
 
     let response = CreateInteractionResponse::Message(response_message);
 
-    if let Err(error) = interaction.create_response(&ctx.http, response).await {
+    if let Err(error) = response::reply(&ctx.http, interaction, response).await {
         error!(
             error = %error,
             interaction_id = ?interaction.id,

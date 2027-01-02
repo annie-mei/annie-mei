@@ -1,5 +1,5 @@
 use crate::{
-    commands::context::CommandContext,
+    commands::{context::CommandContext, latency::ReplyKind, response},
     models::{
         db::settings::{
             ResolvedSettingLayers, SettingsStorageError, resolve_all_setting_layers,
@@ -231,7 +231,7 @@ fn render_settings_panel_with_notice(panel: &SettingsPanel, notice: Option<&str>
 
 #[instrument(name = "command.settings.run", skip(ctx, interaction))]
 pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
-    let _ = interaction.defer_ephemeral(&ctx.http).await;
+    let _ = response::defer(&ctx.http, interaction, true).await;
 
     let user = &interaction.user;
     configure_sentry_scope("Settings", user.id.get(), None);
@@ -242,6 +242,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             ctx,
             "I can't reach my database right now. Please try again later.".to_string(),
             Vec::new(),
+            ReplyKind::Fallback,
         )
         .await;
         return;
@@ -264,6 +265,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
                 ctx,
                 "I couldn't read your settings right now. Please try again later.".to_string(),
                 Vec::new(),
+                ReplyKind::Fallback,
             )
             .await;
             return;
@@ -275,6 +277,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         ctx,
         render_settings_panel(&response),
         settings_panel_components(&response),
+        ReplyKind::Success,
     )
     .await;
 }
@@ -739,19 +742,20 @@ fn panel_button(
 
 #[instrument(
     name = "command.settings.respond_command",
-    skip(interaction, ctx, components)
+    skip(interaction, ctx, content, components, kind)
 )]
 async fn respond_to_command(
     interaction: &mut CommandInteraction,
     ctx: &CommandContext,
     content: String,
     components: Vec<CreateActionRow>,
+    kind: ReplyKind,
 ) {
     let builder = EditInteractionResponse::new()
         .content(content)
         .components(components);
 
-    let _ = interaction.edit_response(&ctx.http, builder).await;
+    let _ = response::edit(&ctx.http, interaction, builder, kind).await;
 }
 
 #[instrument(

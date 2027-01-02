@@ -4,6 +4,7 @@ use crate::{
     commands::{
         context::CommandContext,
         input_validation::validate_search_term,
+        latency::ReplyKind,
         response::{CommandResponse, defer_search, edit_search},
         traits::{AniListSource, MediaDataSource},
     },
@@ -107,6 +108,7 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
             interaction,
             "anime",
             ack_at_ms,
+            ReplyKind::Rejected,
             CommandResponse::Content(NSFW_NOT_ALLOWED.into()),
         )
         .await;
@@ -143,7 +145,8 @@ pub async fn run(ctx: &CommandContext, interaction: &mut CommandInteraction) {
         title_preference,
     );
 
-    edit_search(&ctx.http, interaction, "anime", ack_at_ms, response).await;
+    let kind = response.lookup_reply_kind();
+    edit_search(&ctx.http, interaction, "anime", ack_at_ms, kind, response).await;
 }
 
 /// Defer the interaction and validate the required search option.
@@ -166,7 +169,15 @@ pub async fn defer_and_validate_search(
         let response = CommandResponse::Content(
             "Tell me which anime to look up with `search:<name or AniList ID>`.".into(),
         );
-        edit_search(http, interaction, "anime", ack_at_ms, response).await;
+        edit_search(
+            http,
+            interaction,
+            "anime",
+            ack_at_ms,
+            ReplyKind::Rejected,
+            response,
+        )
+        .await;
         return None;
     };
 
@@ -174,7 +185,15 @@ pub async fn defer_and_validate_search(
         let response = CommandResponse::Content(format!(
             "I couldn't use that search: {err}. Try an anime title or AniList ID."
         ));
-        edit_search(http, interaction, "anime", ack_at_ms, response).await;
+        edit_search(
+            http,
+            interaction,
+            "anime",
+            ack_at_ms,
+            ReplyKind::Rejected,
+            response,
+        )
+        .await;
         return None;
     }
 

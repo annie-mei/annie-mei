@@ -9,7 +9,7 @@ use std::{
 };
 
 use annie_mei::{
-    commands::{context::CommandContext, dispatch_command, dispatch_component},
+    commands::{BotCommand, context::CommandContext, dispatch_command, dispatch_component},
     utils::{
         database::{DatabasePoolKey, DbPool, run_migrations},
         requests::anilist::AniListClient,
@@ -22,6 +22,7 @@ use axum::{
     http::{Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
+use httpmock::{Method as MockMethod, MockServer};
 use serde_json::{Value, json};
 use serenity::{
     all::{ApplicationId, Interaction, Message},
@@ -248,7 +249,7 @@ impl Journey {
         timeout(Duration::from_secs(5), async {
             match interaction {
                 Interaction::Command(mut command) => {
-                    dispatch_command(&self.ctx, &mut command).await
+                    dispatch_command(&self.ctx, &mut command, started).await
                 }
                 Interaction::Component(mut component) => {
                     dispatch_component(&self.ctx, &mut component).await
@@ -349,6 +350,68 @@ fn component(user: &str, custom_id: &str, value: Option<&str>, permissions: Opti
 #[instrument(skip_all)]
 fn content(response: &Value) -> &str {
     response["content"].as_str().expect("text response")
+}
+
+#[tokio::test]
+#[ignore = "requires a clean synthetic environment; run scripts/qa.sh"]
+#[instrument(skip_all)]
+async fn catalog_commands_acknowledge_and_finish_through_dispatch() {
+    let server = MockServer::start_async().await;
+    let ctx = CommandContext {
+        http: Arc::new(
+            HttpBuilder::new("synthetic-bot-token")
+                .proxy(server.base_url())
+                .application_id(ApplicationId::new(APPLICATION))
+                .ratelimiter_disabled(true)
+                .build(),
+        ),
+        cache: Arc::new(Cache::new()),
+        data: Arc::new(RwLock::new(TypeMap::new())),
+        anilist: AniListClient::new(
+            format!("{}/graphql", server.base_url())
+                .parse()
+                .expect("local URL"),
+            Duration::from_millis(500),
+        )
+        .expect("AniList client"),
+    };
+    let edit = server
+        .mock_async(|when, then| {
+            when.method(MockMethod::PATCH).path(format!(
+                "/api/v10/webhooks/{APPLICATION}/{TOKEN}/messages/@original"
+            ));
+            then.status(200).json_body(message());
+        })
+        .await;
+    let mut edits = 0;
+    for (index, entry) in BotCommand::ALL.into_iter().enumerate() {
+        let mut payload = command(entry.name(), USER, None);
+        let id = 200000000000000000 + index;
+        payload["id"] = json!(id.to_string());
+        let mut interaction = serde_json::from_value::<Interaction>(payload)
+            .expect("valid fixture")
+            .into_command()
+            .expect("slash command");
+        let callback = server
+            .mock_async(|when, then| {
+                when.method(MockMethod::POST)
+                    .path(format!("/api/v10/interactions/{id}/{TOKEN}/callback"));
+                then.status(204);
+            })
+            .await;
+        timeout(
+            Duration::from_secs(3),
+            dispatch_command(&ctx, &mut interaction, Instant::now()),
+        )
+        .await
+        .expect("command must finish with fake dependencies");
+        callback.assert_async().await;
+        if !matches!(entry, BotCommand::Ping | BotCommand::Help) {
+            edits += 1;
+        }
+        edit.assert_calls_async(edits).await;
+    }
+    edit.assert_calls_async(11).await;
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 use crate::{
+    commands::latency::{SongStage, song_io_finish, song_io_start},
     models::mal_response::ParsedSong,
     utils::{
         redis::{check_cache_batch, try_to_cache_response},
@@ -41,7 +42,7 @@ impl SpotifyBackend for DefaultSpotifyBackend {
         match check_cache_batch(keys) {
             Ok(values) => values,
             Err(err) => {
-                info!(error = %err, "Spotify cache batch unavailable");
+                info!(kind = ?err.kind(), "Spotify cache batch unavailable");
                 vec![None; keys.len()]
             }
         }
@@ -50,8 +51,11 @@ impl SpotifyBackend for DefaultSpotifyBackend {
     #[instrument(name = "spotify.backend.authenticate", skip(self))]
     fn authenticate(&mut self) -> bool {
         let spotify = get_spotify_client();
-        if let Err(err) = spotify.request_token() {
-            error!(error = %err, "Failed to request Spotify token");
+        let started = song_io_start();
+        let result = spotify.request_token();
+        song_io_finish(SongStage::Spotify, started, result.is_err());
+        if result.is_err() {
+            error!("Failed to request Spotify token");
             return false;
         }
 
@@ -59,19 +63,22 @@ impl SpotifyBackend for DefaultSpotifyBackend {
         true
     }
 
-    #[instrument(name = "spotify.backend.search", skip(self, song_name, artist_name), fields(song = %song_name, artist = %artist_name))]
+    #[instrument(name = "spotify.backend.search", skip_all)]
     fn search(&mut self, song_name: &str, artist_name: &str) -> SearchOutcome {
         let Some(spotify) = self.client.as_ref() else {
             return SearchOutcome::Failed;
         };
 
-        match send_search_request(spotify, song_name, artist_name) {
+        let started = song_io_start();
+        let result = send_search_request(spotify, song_name, artist_name);
+        song_io_finish(SongStage::Spotify, started, result.is_err());
+        match result {
             Ok(search_result) => match get_url_from_search_result(search_result) {
                 Some(url) => SearchOutcome::Found(url),
                 None => SearchOutcome::NotFound,
             },
-            Err(err) => {
-                info!(error = %err, "Could not find Spotify track");
+            Err(_) => {
+                info!("Could not find Spotify track");
                 SearchOutcome::Failed
             }
         }
@@ -98,7 +105,7 @@ fn get_spotify_client() -> ClientCredsSpotify {
     spotify
 }
 
-#[instrument(name = "spotify.send_search_request", skip(spotify, song_name, artist_name), fields(song = %song_name, artist = %artist_name))]
+#[instrument(name = "spotify.send_search_request", skip_all)]
 fn send_search_request(
     spotify: &ClientCredsSpotify,
     song_name: &str,
@@ -122,7 +129,7 @@ fn get_url_from_search_result(search_result: SearchResult) -> Option<String> {
         // Gets URL for top result
         if !page.items.is_empty() {
             let track = &page.items[0];
-            info!("Found track: {track:#?}");
+            info!("Found Spotify track");
             return Some(track.external_urls["spotify"].to_owned());
         }
         None
@@ -132,7 +139,7 @@ fn get_url_from_search_result(search_result: SearchResult) -> Option<String> {
     }
 }
 
-#[instrument(name = "spotify.search_song", skip(backend, kana_name, romaji_name, artist_name), fields(song = %romaji_name, artist = %artist_name))]
+#[instrument(name = "spotify.search_song", skip_all)]
 fn search_song<B: SpotifyBackend>(
     backend: &mut B,
     romaji_name: &str,

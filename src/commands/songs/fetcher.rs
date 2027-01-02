@@ -1,5 +1,6 @@
 use crate::utils::requests::anilist::AniListClient;
 use crate::{
+    commands::latency::{SongStage, song_io_finish, song_io_start},
     models::{
         anilist_anime::Anime, mal_response::MalResponse, media_type::MediaType as Type,
         transformers::Transformers,
@@ -29,7 +30,10 @@ pub async fn fetcher(client: &AniListClient, args: CommandDataOptionValue) -> So
         return SongFetchResult::AnimeNotFoundOnMal;
     };
 
-    let mal_fetcher_response = match my_anime_list::send_request(mal_id).await {
+    let started = song_io_start();
+    let result = my_anime_list::send_request(mal_id).await;
+    song_io_finish(SongStage::Mal, started, result.is_err());
+    let mal_fetcher_response = match result {
         Ok(response) => response,
         Err(err) => {
             error!(error = %err, mal_id = mal_id, "Failed to fetch MAL data for anime");
