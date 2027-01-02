@@ -8,7 +8,8 @@ use crate::{
 };
 
 use rspotify::{
-    ClientCredsSpotify, Credentials,
+    ClientCredsSpotify, ClientError, Credentials,
+    http::HttpError,
     model::{Country, Market, SearchResult, SearchType},
     prelude::*,
 };
@@ -54,8 +55,13 @@ impl SpotifyBackend for DefaultSpotifyBackend {
         let started = song_io_start();
         let result = spotify.request_token();
         song_io_finish(SongStage::Spotify, started, result.is_err());
-        if result.is_err() {
-            error!("Failed to request Spotify token");
+        if let Err(err) = result {
+            let (kind, status) = spotify_error_fields(&err);
+            error!(
+                error_kind = kind,
+                http_status = status,
+                "Failed to request Spotify token"
+            );
             return false;
         }
 
@@ -77,8 +83,13 @@ impl SpotifyBackend for DefaultSpotifyBackend {
                 Some(url) => SearchOutcome::Found(url),
                 None => SearchOutcome::NotFound,
             },
-            Err(_) => {
-                info!("Could not find Spotify track");
+            Err(err) => {
+                let (kind, status) = spotify_error_fields(&err);
+                info!(
+                    error_kind = kind,
+                    http_status = status,
+                    "Spotify track search failed"
+                );
                 SearchOutcome::Failed
             }
         }
@@ -87,6 +98,21 @@ impl SpotifyBackend for DefaultSpotifyBackend {
     #[instrument(name = "spotify.backend.write_cache", skip(self, key, value), fields(key_len = key.len(), value_len = value.len()))]
     fn write_cache(&mut self, key: &str, value: &str) {
         try_to_cache_response(key, value);
+    }
+}
+
+// Only record allowlisted fields. Client errors can contain request URLs or response data.
+#[instrument(skip_all)]
+fn spotify_error_fields(error: &ClientError) -> (&'static str, Option<u16>) {
+    match error {
+        ClientError::Http(error) => match error.as_ref() {
+            HttpError::StatusCode(response) => ("http_status", Some(response.status())),
+            HttpError::Transport(_) => ("transport", None),
+            HttpError::Io(_) => ("response_io", None),
+        },
+        ClientError::InvalidToken => ("invalid_token", None),
+        ClientError::ParseJson(_) => ("invalid_json", None),
+        _ => ("client", None),
     }
 }
 

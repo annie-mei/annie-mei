@@ -4,7 +4,7 @@
 
 use std::{
     env,
-    sync::Arc,
+    sync::{Arc, Mutex as SyncMutex},
     time::{Duration, Instant},
 };
 
@@ -23,6 +23,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use httpmock::{Method as MockMethod, MockServer};
+use sentry::{
+    Client, ClientOptions, Envelope, Hub, Scope, SentryFutureExt, Transport,
+    protocol::{EnvelopeItem, ItemContainer, Log},
+};
 use serde_json::{Value, json};
 use serenity::{
     all::{ApplicationId, Interaction, Message},
@@ -352,6 +356,27 @@ fn content(response: &Value) -> &str {
     response["content"].as_str().expect("text response")
 }
 
+#[derive(Default)]
+struct CatalogLogs(SyncMutex<Vec<Log>>);
+
+impl Transport for CatalogLogs {
+    #[instrument(skip_all)]
+    fn send_envelope(&self, envelope: Envelope) {
+        for item in envelope.items() {
+            match item {
+                EnvelopeItem::ItemContainer(ItemContainer::Logs(logs)) => {
+                    self.0
+                        .lock()
+                        .expect("log capture lock")
+                        .extend_from_slice(logs);
+                }
+                EnvelopeItem::Transaction(_) => panic!("catalog trace was sampled"),
+                _ => {}
+            }
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a clean synthetic environment; run scripts/qa.sh"]
 #[instrument(skip_all)]
@@ -383,6 +408,17 @@ async fn catalog_commands_acknowledge_and_finish_through_dispatch() {
             then.status(200).json_body(message());
         })
         .await;
+    let logs = Arc::new(CatalogLogs::default());
+    let client = Arc::new(Client::from(
+        ClientOptions::new()
+            .dsn("http://synthetic@localhost/1")
+            .traces_sample_rate(0.0)
+            .transport(Arc::clone(&logs)),
+    ));
+    let hub = Arc::new(Hub::new(
+        Some(Arc::clone(&client)),
+        Arc::new(Scope::default()),
+    ));
     let mut edits = 0;
     for (index, entry) in BotCommand::ALL.into_iter().enumerate() {
         let mut payload = command(entry.name(), USER, None);
@@ -399,12 +435,24 @@ async fn catalog_commands_acknowledge_and_finish_through_dispatch() {
                 then.status(204);
             })
             .await;
-        timeout(
-            Duration::from_secs(3),
-            dispatch_command(&ctx, &mut interaction, Instant::now()),
-        )
-        .await
-        .expect("command must finish with fake dependencies");
+        async {
+            let trace =
+                sentry::start_transaction(sentry::TransactionContext::new(entry.name(), "command"));
+            sentry::configure_scope(|scope| scope.set_span(Some(trace.clone().into())));
+            timeout(
+                Duration::from_secs(3),
+                dispatch_command(
+                    &ctx,
+                    &mut interaction,
+                    Instant::now() - Duration::from_millis(20),
+                ),
+            )
+            .await
+            .expect("command must finish with fake dependencies");
+            trace.finish();
+        }
+        .bind_hub(Arc::clone(&hub))
+        .await;
         callback.assert_async().await;
         if !matches!(entry, BotCommand::Ping | BotCommand::Help) {
             edits += 1;
@@ -412,6 +460,35 @@ async fn catalog_commands_acknowledge_and_finish_through_dispatch() {
         edit.assert_calls_async(edits).await;
     }
     edit.assert_calls_async(11).await;
+    assert!(client.flush(Some(Duration::from_secs(1))));
+    let records = logs.0.lock().expect("log capture lock");
+    assert_eq!(records.len(), 2 * BotCommand::ALL.len());
+    for (pair, entry) in records.chunks_exact(2).zip(BotCommand::ALL) {
+        assert_eq!(pair[0].body, "discord_command_latency_started");
+        assert_eq!(pair[1].body, "discord_command_latency_finished");
+        for log in pair {
+            assert_eq!(log.attributes["command"], entry.name().into());
+        }
+        let name = entry.name();
+        let terminal = &pair[1].attributes;
+        assert_eq!(terminal["ack_status"], "accepted".into(), "{name}");
+        assert_eq!(terminal["reply_status"], "accepted".into(), "{name}");
+        let ack = terminal["ack_ms"]
+            .0
+            .as_f64()
+            .expect("numeric acknowledgement duration");
+        let final_reply = terminal["final_ms"]
+            .0
+            .as_f64()
+            .expect("numeric final reply duration");
+        assert!(ack >= 20.0 && final_reply >= ack, "{name}");
+        if matches!(entry, BotCommand::Ping | BotCommand::Help) {
+            assert_eq!(terminal["ack_mode"], "direct".into(), "{name}");
+            assert_eq!(ack, final_reply, "{name}");
+        } else {
+            assert_eq!(terminal["ack_mode"], "deferred".into(), "{name}");
+        }
+    }
 }
 
 #[tokio::test]
